@@ -14,7 +14,7 @@ import {
   DescartarSugerenciaDto,
   InsumoPlanificadoDto,
 } from './dto/agronomia.dto';
-import { auditar, edadMesesSql, esAdmin, sumarDias, validarRango } from './comun';
+import { auditar, camposDelTipo, edadMesesSql, esAdmin, plantasDeActividad, sumarDias, validarRango } from './comun';
 
 /** Máximo de eventos que crea una repetición. */
 const MAX_REPETICIONES = 60;
@@ -26,7 +26,8 @@ const textoHorario = (inicio?: string | null, fin?: string | null) =>
 const ORDEN_PRIORIDAD = `CASE p.prioridad WHEN 'ALTA' THEN 0 WHEN 'MEDIA' THEN 1 ELSE 2 END`;
 
 const SELECT_PLANIFICACION = `
-  SELECT p.id, p.titulo, p.tipo_tarea_id, tt.nombre_tarea AS tipo, tt.color, tt.consume_insumos,
+  SELECT p.id, p.titulo, p.tipo_tarea_id, tt.nombre_tarea AS tipo, tt.color, tt.consume_insumos, tt.app_registro,
+         ${plantasDeActividad('p.id')} AS plantas, ${camposDelTipo('p.tipo_tarea_id')} AS campos,
          p.lote_id, l.nombre_lote AS lote, p.planta_id, pl.codigo_planta AS planta,
          p.curso_id, c.nombre AS curso, p.fecha::text AS fecha, p.fecha_fin::text AS fecha_fin,
          to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio, to_char(p.hora_fin, 'HH24:MI') AS hora_fin,
@@ -132,6 +133,32 @@ export class PlanificacionesService {
     }
   }
 
+  /** Plantas concretas de la actividad: deben ser del lote y estar vivas. Reemplaza las anteriores. */
+  private async guardarPlantas(m: EntityManager, planificacionId: number, loteId: number, plantas: number[]) {
+    if (plantas.length) {
+      const [{ n }] = await m.query(
+        `SELECT count(*)::int AS n FROM plantas
+          WHERE id = ANY($1) AND lote_id = $2 AND estado_planta <> 'INACTIVA'`,
+        [plantas, loteId],
+      );
+      if (n !== plantas.length) {
+        throw new BadRequestException('Alguna planta elegida no es del lote o está muerta');
+      }
+    }
+    await m.query(`DELETE FROM planificacion_plantas WHERE planificacion_id = $1`, [planificacionId]);
+    await m.query(
+      `INSERT INTO planificacion_plantas (planificacion_id, planta_id) SELECT $1, unnest($2::int[])`,
+      [planificacionId, plantas],
+    );
+    // Con una sola planta, también en planta_id (lo leen las apps desde antes), y en las tareas sin terminar.
+    const plantaId = plantas.length === 1 ? plantas[0] : null;
+    await m.query(`UPDATE planificaciones SET planta_id = $2 WHERE id = $1`, [planificacionId, plantaId]);
+    await m.query(
+      `UPDATE tareas SET planta_id = $2 WHERE planificacion_id = $1 AND estado IN ('PENDIENTE', 'EN_PROCESO')`,
+      [planificacionId, plantaId],
+    );
+  }
+
   /** Crea una tarea por estudiante con las fechas, el lote y el tipo de la planificación. */
   private async crearTareas(m: EntityManager, actor: UsuarioSesion, planificacionId: number, estudiantes: number[]) {
     if (!estudiantes.length) return;
@@ -212,6 +239,9 @@ export class PlanificacionesService {
         if (rec) prioridad = rec.prioridad;
       }
 
+      // planta_id suelto (clientes de antes) cuenta como una lista de una planta.
+      const plantas = dto.plantas?.length ? dto.plantas : dto.planta_id ? [dto.planta_id] : [];
+
       const ids: number[] = [];
       for (const fecha of fechas) {
         const [{ id }] = await m.query(
@@ -232,6 +262,7 @@ export class PlanificacionesService {
             + (serieId ? ` (repetición ${ids.length + 1} de ${fechas.length})` : ''),
         });
         if (dto.insumos?.length) await this.guardarInsumos(m, id, dto.insumos);
+        if (plantas.length) await this.guardarPlantas(m, id, dto.lote_id, plantas);
         await this.crearTareas(m, actor, id, estudiantes);
         ids.push(id);
       }
@@ -269,6 +300,9 @@ export class PlanificacionesService {
         [id, fecha, fechaFin],
       );
       if (dto.insumos) await this.guardarInsumos(m, id, dto.insumos);
+      const plantasAntes = (actual.plantas as { id: number }[]).map((x) => x.id).sort().join(',');
+      const plantasCambiaron = !!dto.plantas && [...dto.plantas].sort().join(',') !== plantasAntes;
+      if (plantasCambiaron) await this.guardarPlantas(m, id, actual.lote_id, dto.plantas!);
       // El formulario siempre envía la lista; solo se menciona si cambió.
       const firmaInsumos = (lista: { insumo_id: number; cantidad: number }[]) =>
         lista.map((i) => `${i.insumo_id}:${Number(i.cantidad)}`).sort().join(',');
@@ -280,6 +314,7 @@ export class PlanificacionesService {
           : '',
         prioridad !== actual.prioridad ? `prioridad: ${actual.prioridad} → ${prioridad}` : '',
         insumosCambiaron ? 'insumos planificados actualizados' : '',
+        plantasCambiaron ? `plantas: ${dto.plantas!.length || 'todo el lote'}` : '',
         fecha !== actual.fecha && movidas ? `${movidas} asignaciones movidas` : '',
       ].filter(Boolean);
       await auditar(m, actor, {

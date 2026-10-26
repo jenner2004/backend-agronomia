@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   DefaultValuePipe,
   Get,
   Param,
@@ -21,19 +22,26 @@ import {
   ActualizarInsumoDto,
   ActualizarLoteDto,
   ActualizarPlanificacionDto,
+  ActualizarPlantaDto,
   AsignarEstudiantesDto,
   ConsumoInsumoDto,
   CrearCursoDto,
   CrearInsumoDto,
   CrearLoteDto,
   CrearPlanificacionDto,
+  CrearTerrenoDto,
   DescartarSugerenciaDto,
   EstadoTareaDto,
   EstudiantesCursoDto,
+  FiltroAfectacionesDto,
   FiltroReporteDto,
+  FiltroResultadosDto,
   MovimientoInsumoDto,
   RangoFechasDto,
   RecomendacionDto,
+  RepartirTerrenoDto,
+  RetirarDto,
+  ValidacionRegistroDto,
 } from './dto/agronomia.dto';
 import { AgronomiaService } from './agronomia.service';
 import { LotesService } from './lotes.service';
@@ -42,6 +50,9 @@ import { InsumosService } from './insumos.service';
 import { CursosService } from './cursos.service';
 import { RecomendacionesService } from './recomendaciones.service';
 import { ReportesService } from './reportes.service';
+import { TerrenosService } from './terrenos.service';
+import { ResultadosService } from './resultados.service';
+import { SanidadService } from './sanidad.service';
 
 const enteroOpcional = new ParseIntPipe({ optional: true });
 
@@ -71,6 +82,13 @@ export class AgronomiaController {
     @Query('curso_id', enteroOpcional) cursoId?: number,
   ) {
     return this.servicio.estudiantes(busqueda, carreraId, cursoId);
+  }
+
+  // Cualquier usuario con sesión: las apps de Producción y Sanidad arman con esto
+  // el formulario de registro (app que registra cada tipo y campos con su etiqueta).
+  @Get('tipos-tarea')
+  tiposTarea() {
+    return this.servicio.tiposTarea();
   }
 
   // Cualquier usuario con sesión: cada uno ve y actualiza sus propias tareas.
@@ -121,6 +139,61 @@ export class LotesController {
   @Put(':id')
   actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarLoteDto) {
     return this.servicio.actualizar(req.user, id, dto);
+  }
+}
+
+@UseGuards(SesionGuard, PermisosGuard)
+@RequierePermisos('AGRO_LOTES')
+@Controller('agronomia/terrenos')
+export class TerrenosController {
+  constructor(private readonly servicio: TerrenosService) {}
+
+  /** ?retirados=true incluye los terrenos retirados. */
+  @Get()
+  listar(@Query('retirados', new DefaultValuePipe(false), ParseBoolPipe) retirados: boolean) {
+    return this.servicio.listar(retirados);
+  }
+
+  @Get(':id')
+  obtener(@Param('id', ParseIntPipe) id: number) {
+    return this.servicio.obtener(id);
+  }
+
+  @Post()
+  crear(@Req() req: RequestConUsuario, @Body() dto: CrearTerrenoDto) {
+    return this.servicio.crear(req.user, dto);
+  }
+
+  @Put(':id')
+  actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: CrearTerrenoDto) {
+    return this.servicio.actualizar(req.user, id, dto);
+  }
+
+  @Post(':id/repartir')
+  repartir(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: RepartirTerrenoDto) {
+    return this.servicio.repartir(req.user, id, dto);
+  }
+
+  @Patch(':id/retirar')
+  retirar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: RetirarDto) {
+    return this.servicio.retirar(req.user, id, dto.motivo);
+  }
+
+  @Delete(':id')
+  eliminar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number) {
+    return this.servicio.eliminar(req.user, id);
+  }
+}
+
+@UseGuards(SesionGuard, PermisosGuard)
+@RequierePermisos('AGRO_LOTES')
+@Controller('agronomia/plantas')
+export class PlantasController {
+  constructor(private readonly servicio: LotesService) {}
+
+  @Patch(':id')
+  actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarPlantaDto) {
+    return this.servicio.actualizarPlanta(req.user, id, dto);
   }
 }
 
@@ -181,6 +254,43 @@ export class PlanificacionesController {
     @Query('serie', new DefaultValuePipe(false), ParseBoolPipe) serie: boolean,
   ) {
     return this.servicio.cancelar(req.user, id, serie);
+  }
+}
+
+/** Resultados que devuelven los estudiantes: verlos con etiquetas, validarlos o anularlos. */
+@UseGuards(SesionGuard, PermisosGuard)
+@RequierePermisos('AGRO_ACTIVIDADES')
+@Controller('agronomia')
+export class ResultadosController {
+  constructor(
+    private readonly servicio: ResultadosService,
+    private readonly sanidad: SanidadService,
+  ) {}
+
+  @Get('resultados')
+  listar(@Query() filtro: FiltroResultadosDto) {
+    return this.servicio.listar(filtro);
+  }
+
+  @Get('resultados/por-revisar')
+  porRevisar() {
+    return this.servicio.porRevisar();
+  }
+
+  /** Afectaciones que registró Sanidad (solo lectura; vacío si su tabla aún no existe). */
+  @RequierePermisos('AGRO_ACTIVIDADES', 'AGRO_LOTES')
+  @Get('afectaciones')
+  afectaciones(@Query() filtro: FiltroAfectacionesDto) {
+    return this.sanidad.afectaciones(filtro);
+  }
+
+  @Patch('registros/:id/validacion')
+  validar(
+    @Req() req: RequestConUsuario,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: ValidacionRegistroDto,
+  ) {
+    return this.servicio.validar(req.user, id, dto);
   }
 }
 

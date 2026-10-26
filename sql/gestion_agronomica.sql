@@ -1,9 +1,10 @@
 -- =============================================================================
--- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 6
+-- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 9
 -- Solo toca tablas del módulo (lotes, plantas, tipos_tarea, tareas) y las del
--- control de acceso que administra este proyecto (permisos, rol_permisos).
+-- control de acceso que administra este proyecto (permisos, rol_permisos; y solo
+-- índices en carrera_permisos, usuario_permisos y usuarios).
 -- No modifica tablas de otros módulos (registros, token_session, sensores…).
--- Solo AGREGA columnas, tablas, vistas, restricciones, datos y un trigger en tareas.
+-- Solo AGREGA columnas, tablas, vistas, restricciones, datos y triggers (tareas, lotes).
 -- No borra nada del grupo.
 -- Las fechas de alta y cambio se registran en la tabla auditoria, no en columnas
 -- creado_at (la versión 3 quita las que agregaba la versión 2).
@@ -447,6 +448,217 @@ INSERT INTO public.rol_permisos (rol_id, permiso_id)
 SELECT r.id, p.id FROM public.roles r, public.permisos p
  WHERE r.nombre_rol = 'DOCENTE'
    AND p.codigo IN ('AGRO_INSUMOS', 'AGRO_CURSOS', 'AGRO_RECOMENDACIONES', 'AGRO_DASHBOARD')
+ON CONFLICT DO NOTHING;
+
+-- -----------------------------------------------------------------------------
+-- 11. Ajustes de la versión 7 (revisión de la base del 26/10)
+-- -----------------------------------------------------------------------------
+-- Estados obligatorios con su valor por defecto (antes aceptaban NULL).
+UPDATE public.tareas      SET estado = 'PENDIENTE'    WHERE estado IS NULL;
+UPDATE public.lotes       SET estado = 'ACTIVO'       WHERE estado IS NULL;
+UPDATE public.tipos_tarea SET estado = 'ACTIVO'       WHERE estado IS NULL;
+UPDATE public.plantas     SET estado_planta = 'ACTIVA' WHERE estado_planta IS NULL;
+ALTER TABLE public.tareas      ALTER COLUMN estado SET DEFAULT 'PENDIENTE', ALTER COLUMN estado SET NOT NULL;
+ALTER TABLE public.lotes       ALTER COLUMN estado SET DEFAULT 'ACTIVO', ALTER COLUMN estado SET NOT NULL;
+ALTER TABLE public.tipos_tarea ALTER COLUMN estado SET DEFAULT 'ACTIVO', ALTER COLUMN estado SET NOT NULL;
+ALTER TABLE public.plantas     ALTER COLUMN estado_planta SET DEFAULT 'ACTIVA', ALTER COLUMN estado_planta SET NOT NULL;
+
+-- La regla «lote plantado con fecha de siembra» se creó NOT VALID para no
+-- bloquear lotes viejos; se valida solo si ya no queda ninguno que la incumpla.
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public.lotes WHERE etapa = 'PLANTADO' AND fecha_siembra IS NULL) THEN
+    ALTER TABLE public.lotes VALIDATE CONSTRAINT chk_lotes_plantado_con_fecha;
+  ELSE
+    RAISE NOTICE 'chk_lotes_plantado_con_fecha sigue sin validar: hay lotes plantados sin fecha de siembra';
+  END IF;
+END $$;
+
+-- Índices de las llaves foráneas que no tenían (consultas y borrados en cascada).
+CREATE INDEX IF NOT EXISTS idx_cursos_docente                 ON public.cursos (docente_id);
+CREATE INDEX IF NOT EXISTS idx_planif_creado_por              ON public.planificaciones (creado_por);
+CREATE INDEX IF NOT EXISTS idx_planif_curso                   ON public.planificaciones (curso_id);
+CREATE INDEX IF NOT EXISTS idx_planif_recomendacion           ON public.planificaciones (recomendacion_id);
+CREATE INDEX IF NOT EXISTS idx_planif_tipo_tarea              ON public.planificaciones (tipo_tarea_id);
+CREATE INDEX IF NOT EXISTS idx_planif_insumos_insumo          ON public.planificacion_insumos (insumo_id);
+CREATE INDEX IF NOT EXISTS idx_recomendaciones_tipo_tarea     ON public.recomendaciones (tipo_tarea_id);
+CREATE INDEX IF NOT EXISTS idx_rec_descartadas_recomendacion  ON public.recomendaciones_descartadas (recomendacion_id);
+CREATE INDEX IF NOT EXISTS idx_rec_descartadas_descartado_por ON public.recomendaciones_descartadas (descartado_por);
+CREATE INDEX IF NOT EXISTS idx_tareas_asignado_por            ON public.tareas (asignado_por);
+CREATE INDEX IF NOT EXISTS idx_tarea_insumos_registrado_por   ON public.tarea_insumos (registrado_por);
+CREATE INDEX IF NOT EXISTS idx_movimientos_insumo_tarea       ON public.movimientos_insumo (tarea_insumo_id);
+CREATE INDEX IF NOT EXISTS idx_movimientos_insumo_usuario     ON public.movimientos_insumo (usuario_id);
+-- Control de acceso (también de este módulo): solo índices, sin cambiar columnas.
+CREATE INDEX IF NOT EXISTS idx_rol_permisos_permiso           ON public.rol_permisos (permiso_id);
+CREATE INDEX IF NOT EXISTS idx_carrera_permisos_permiso       ON public.carrera_permisos (permiso_id);
+CREATE INDEX IF NOT EXISTS idx_usuario_permisos_permiso       ON public.usuario_permisos (permiso_id);
+CREATE INDEX IF NOT EXISTS idx_usuarios_creado_por            ON public.usuarios (creado_por);
+
+-- -----------------------------------------------------------------------------
+-- 12. Terrenos (versión 8): un terreno es una cuadrícula de árboles
+--     (columnas × filas, con su marco de plantación) que se reparte en lotes
+--     rectangulares; cada celda de un lote plantado es una planta con su posición.
+--     Referencia: guanábana a 5×5 m o 6×6 m (≈ 400 o 278 árboles por hectárea).
+-- -----------------------------------------------------------------------------
+DO $$ BEGIN
+  CREATE TYPE public.terrenos_estado_enum AS ENUM ('ACTIVO', 'RETIRADO');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+CREATE TABLE IF NOT EXISTS public.terrenos (
+  id                  serial PRIMARY KEY,
+  codigo              varchar(20)  NOT NULL UNIQUE,                 -- p. ej. «T001»
+  nombre              varchar(100) NOT NULL,
+  ubicacion           varchar(150),
+  columnas            smallint NOT NULL CHECK (columnas BETWEEN 1 AND 200),   -- árboles por fila
+  filas               smallint NOT NULL CHECK (filas BETWEEN 1 AND 200),
+  distancia_plantas_m numeric(4,2) NOT NULL DEFAULT 5 CHECK (distancia_plantas_m > 0),  -- dentro de la fila
+  distancia_filas_m   numeric(4,2) NOT NULL DEFAULT 5 CHECK (distancia_filas_m > 0),    -- entre filas
+  estado              public.terrenos_estado_enum NOT NULL DEFAULT 'ACTIVO',
+  fecha_retiro        date,
+  motivo_retiro       text,
+  observacion         text,
+  CONSTRAINT chk_terrenos_retiro CHECK (estado <> 'RETIRADO' OR fecha_retiro IS NOT NULL)
+);
+COMMENT ON TABLE public.terrenos IS
+  'Terreno de cultivo: cuadrícula de columnas × filas de árboles; largo, ancho y área se calculan con el marco de plantación.';
+
+-- Posición del lote dentro de la cuadrícula del terreno (NULL en los lotes anteriores a la versión 8)
+ALTER TABLE public.lotes
+  ADD COLUMN IF NOT EXISTS terreno_id  integer REFERENCES public.terrenos(id),
+  ADD COLUMN IF NOT EXISTS fila_inicio smallint,
+  ADD COLUMN IF NOT EXISTS fila_fin    smallint,
+  ADD COLUMN IF NOT EXISTS col_inicio  smallint,
+  ADD COLUMN IF NOT EXISTS col_fin     smallint;
+ALTER TABLE public.lotes DROP CONSTRAINT IF EXISTS chk_lotes_rectangulo;
+ALTER TABLE public.lotes ADD CONSTRAINT chk_lotes_rectangulo CHECK (
+  (fila_inicio IS NULL AND fila_fin IS NULL AND col_inicio IS NULL AND col_fin IS NULL)
+  OR (terreno_id IS NOT NULL AND fila_inicio >= 1 AND fila_fin >= fila_inicio
+      AND col_inicio >= 1 AND col_fin >= col_inicio));
+CREATE INDEX IF NOT EXISTS idx_lotes_terreno ON public.lotes (terreno_id);
+
+-- Posición de cada planta en la cuadrícula del terreno
+ALTER TABLE public.plantas
+  ADD COLUMN IF NOT EXISTS fila    smallint,
+  ADD COLUMN IF NOT EXISTS columna smallint;
+ALTER TABLE public.plantas DROP CONSTRAINT IF EXISTS chk_plantas_posicion;
+ALTER TABLE public.plantas ADD CONSTRAINT chk_plantas_posicion CHECK (
+  (fila IS NULL AND columna IS NULL) OR (fila >= 1 AND columna >= 1));
+CREATE UNIQUE INDEX IF NOT EXISTS uq_plantas_posicion
+  ON public.plantas (lote_id, fila, columna) WHERE fila IS NOT NULL;
+
+-- La base garantiza (aunque el lote lo cree otro módulo) que un lote activo cabe
+-- en su terreno y no se monta sobre otro lote activo del mismo terreno.
+CREATE OR REPLACE FUNCTION public.lotes_validar_rectangulo() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE t record;
+BEGIN
+  IF NEW.terreno_id IS NULL OR NEW.fila_inicio IS NULL OR NEW.estado <> 'ACTIVO' THEN
+    RETURN NEW;
+  END IF;
+  SELECT columnas, filas, estado INTO t FROM public.terrenos WHERE id = NEW.terreno_id;
+  IF t.estado <> 'ACTIVO' THEN
+    RAISE EXCEPTION USING ERRCODE = 'check_violation', CONSTRAINT = 'chk_lotes_terreno_activo',
+      MESSAGE = 'El terreno está retirado';
+  END IF;
+  IF NEW.fila_fin > t.filas OR NEW.col_fin > t.columnas THEN
+    RAISE EXCEPTION USING ERRCODE = 'check_violation', CONSTRAINT = 'chk_lotes_dentro_terreno',
+      MESSAGE = 'El lote se sale del terreno';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.lotes o
+              WHERE o.terreno_id = NEW.terreno_id AND o.id <> NEW.id AND o.estado = 'ACTIVO'
+                AND o.fila_inicio <= NEW.fila_fin AND NEW.fila_inicio <= o.fila_fin
+                AND o.col_inicio <= NEW.col_fin AND NEW.col_inicio <= o.col_fin) THEN
+    RAISE EXCEPTION USING ERRCODE = 'check_violation', CONSTRAINT = 'chk_lotes_sin_solape',
+      MESSAGE = 'El lote se monta sobre otro lote del terreno';
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS trg_lotes_validar_rectangulo ON public.lotes;
+CREATE TRIGGER trg_lotes_validar_rectangulo
+  BEFORE INSERT OR UPDATE OF terreno_id, fila_inicio, fila_fin, col_inicio, col_fin, estado ON public.lotes
+  FOR EACH ROW EXECUTE FUNCTION public.lotes_validar_rectangulo();
+
+-- -----------------------------------------------------------------------------
+-- 13. Tarea completa (versión 9): qué app registra cada tipo de tarea, qué datos
+--     devuelve el estudiante (etiqueta de cada columna genérica de «registros»)
+--     y sobre qué plantas concretas es una actividad.
+-- -----------------------------------------------------------------------------
+DO $$ BEGIN
+  CREATE TYPE public.app_registro_enum AS ENUM ('PRODUCCION', 'SANIDAD');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+ALTER TABLE public.tipos_tarea
+  ADD COLUMN IF NOT EXISTS app_registro public.app_registro_enum NOT NULL DEFAULT 'PRODUCCION';
+COMMENT ON COLUMN public.tipos_tarea.app_registro IS
+  'App donde el estudiante registra la tarea: PRODUCCION (Jordan) o SANIDAD (Abad, inspecciones).';
+
+-- Las inspecciones las registra la app de Sanidad (sustituye a los tipos que Sanidad creaba por su cuenta)
+INSERT INTO public.tipos_tarea (nombre_tarea, descripcion, estado, consume_insumos, color, app_registro)
+VALUES ('Inspeccion Fitosanitaria', 'Revision de plantas para detectar plagas y enfermedades (se registra en la app de Sanidad)',
+        'ACTIVO', false, '#B71C1C', 'SANIDAD')
+ON CONFLICT (nombre_tarea) DO NOTHING;
+
+-- Etiqueta de cada columna genérica de «registros» según el tipo de tarea.
+-- Las iniciales son EJEMPLOS a confirmar con Producción (Jordan); lo que gasta de
+-- insumos ya va en tarea_insumos y no se repite aquí.
+CREATE TABLE IF NOT EXISTS public.tipos_tarea_campos (
+  id            serial PRIMARY KEY,
+  tipo_tarea_id integer NOT NULL REFERENCES public.tipos_tarea(id) ON DELETE CASCADE,
+  campo         varchar(20) NOT NULL CHECK (campo IN ('entero_1', 'entero_2', 'entero_3', 'decimal_1', 'decimal_2',
+                                                     'texto_1', 'texto_2', 'fecha_1', 'fecha_2')),
+  etiqueta      varchar(80) NOT NULL,
+  unidad        varchar(20),
+  obligatorio   boolean NOT NULL DEFAULT false,
+  orden         smallint NOT NULL DEFAULT 0,
+  CONSTRAINT uq_tipos_tarea_campo UNIQUE (tipo_tarea_id, campo)
+);
+COMMENT ON TABLE public.tipos_tarea_campos IS
+  'Qué significa cada columna genérica de registros (entero_1, decimal_1, texto_1…) para cada tipo de tarea.';
+
+INSERT INTO public.tipos_tarea_campos (tipo_tarea_id, campo, etiqueta, unidad, obligatorio, orden)
+SELECT t.id, c.campo, c.etiqueta, c.unidad, c.obligatorio, c.orden
+  FROM (VALUES
+    ('Preparacion del Suelo', 'texto_1',   'Tipo de suelo',              NULL,  false, 1),
+    ('Preparacion del Suelo', 'decimal_1', 'Área trabajada',             'ha',  false, 2),
+    ('Preparacion del Suelo', 'entero_1',  'Hoyos o surcos preparados',  'u',   false, 3),
+    ('Siembra',               'entero_1',  'Plantas sembradas',          'u',   true,  1),
+    ('Siembra',               'texto_1',   'Material sembrado',          NULL,  false, 2),
+    ('Riego',                 'decimal_1', 'Agua aplicada',              'L',   true,  1),
+    ('Riego',                 'texto_1',   'Método de riego',            NULL,  false, 2),
+    ('Riego',                 'entero_1',  'Duración',                   'min', false, 3),
+    ('Fertilizacion',         'texto_1',   'Producto aplicado',          NULL,  true,  1),
+    ('Fertilizacion',         'decimal_1', 'Cantidad aplicada',          'kg',  false, 2),
+    ('Cosecha',               'entero_1',  'Frutos cosechados',          'u',   true,  1),
+    ('Cosecha',               'decimal_1', 'Peso cosechado',             'kg',  true,  2),
+    ('Cosecha',               'entero_2',  'Frutos descartados',         'u',   false, 3),
+    ('Cosecha',               'texto_1',   'Estado de madurez',          NULL,  false, 4),
+    ('Poda',                  'entero_1',  'Plantas podadas',            'u',   true,  1),
+    ('Poda',                  'texto_1',   'Tipo de poda',               NULL,  false, 2),
+    ('Control Fitosanitario', 'entero_1',  'Plantas tratadas',           'u',   true,  1),
+    ('Control Fitosanitario', 'texto_1',   'Plaga o enfermedad tratada', NULL,  true,  2),
+    ('Control Fitosanitario', 'texto_2',   'Método de aplicación',       NULL,  false, 3),
+    ('Control de Malezas',    'decimal_1', 'Área desmalezada',           'm²',  false, 1),
+    ('Control de Malezas',    'texto_1',   'Método',                     NULL,  false, 2),
+    ('Polinizacion',          'entero_1',  'Flores polinizadas',         'u',   true,  1),
+    ('Polinizacion',          'texto_1',   'Método',                     NULL,  false, 2),
+    ('Embolsado de Frutos',   'entero_1',  'Frutos embolsados',          'u',   true,  1),
+    ('Floracion',             'entero_1',  'Plantas en floración',       'u',   true,  1),
+    ('Floracion',             'entero_2',  'Flores por planta',          'u',   false, 2),
+    ('Fructificacion',        'entero_1',  'Plantas con frutos',         'u',   true,  1),
+    ('Fructificacion',        'entero_2',  'Frutos cuajados',            'u',   false, 2)
+  ) AS c(tipo, campo, etiqueta, unidad, obligatorio, orden)
+  JOIN public.tipos_tarea t ON t.nombre_tarea = c.tipo
+ON CONFLICT (tipo_tarea_id, campo) DO NOTHING;
+
+-- Plantas concretas de una actividad (sin filas = todo el lote)
+CREATE TABLE IF NOT EXISTS public.planificacion_plantas (
+  planificacion_id integer NOT NULL REFERENCES public.planificaciones(id) ON DELETE CASCADE,
+  planta_id        integer NOT NULL REFERENCES public.plantas(id),
+  PRIMARY KEY (planificacion_id, planta_id)
+);
+CREATE INDEX IF NOT EXISTS idx_planif_plantas_planta ON public.planificacion_plantas (planta_id);
+
+-- Las actividades de antes que apuntaban a una planta pasan a la tabla nueva.
+INSERT INTO public.planificacion_plantas (planificacion_id, planta_id)
+SELECT id, planta_id FROM public.planificaciones WHERE planta_id IS NOT NULL
 ON CONFLICT DO NOTHING;
 
 COMMIT;

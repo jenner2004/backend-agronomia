@@ -27,6 +27,11 @@ const MENSAJES_RESTRICCION: Record<string, string> = {
   chk_lotes_plantado_con_fecha: 'Un lote plantado necesita la fecha de siembra o su edad',
   fk_planif_planta_del_lote: 'La planta seleccionada no pertenece al lote',
   fk_tareas_planta_del_lote: 'La planta seleccionada no pertenece al lote',
+  terrenos_codigo_key: 'Ya existe un terreno con ese código',
+  chk_lotes_dentro_terreno: 'El lote se sale del terreno',
+  chk_lotes_sin_solape: 'El lote se monta sobre otro lote del terreno',
+  chk_lotes_terreno_activo: 'El terreno está retirado',
+  plantas_codigo_planta_key: 'Ya existe una planta con ese código',
 };
 
 @Catch(HttpException, QueryFailedError)

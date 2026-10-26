@@ -7,7 +7,7 @@ import {
 import { DataSource, EntityManager } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { ConsumoInsumoDto } from './dto/agronomia.dto';
-import { auditar, esAdmin, escaparLike, terminadaATiempo } from './comun';
+import { auditar, camposDelTipo, esAdmin, escaparLike, plantasDeActividad, terminadaATiempo } from './comun';
 
 /** Orden de avance de una tarea: no se puede retroceder. */
 const ORDEN_ESTADO: Record<string, number> = { PENDIENTE: 0, EN_PROCESO: 1, FINALIZADA: 2 };
@@ -42,7 +42,8 @@ export class AgronomiaService {
                AND stock_actual <= stock_minimo)::int AS insumos_bajo_minimo,
            (SELECT count(*) FROM planificaciones p WHERE p.estado = 'ACTIVA'
                AND p.fecha BETWEEN current_date AND current_date + 7
-               AND NOT EXISTS (SELECT 1 FROM tareas t WHERE t.planificacion_id = p.id))::int AS sin_asignar`,
+               AND NOT EXISTS (SELECT 1 FROM tareas t WHERE t.planificacion_id = p.id))::int AS sin_asignar,
+           (SELECT count(*) FROM registros WHERE estado = 'REGISTRADO')::int AS por_revisar`,
       ),
       this.db.query(
         `SELECT tipo, nivel, titulo, detalle, referencia_id, lote_id, fecha::text AS fecha
@@ -88,10 +89,7 @@ export class AgronomiaService {
 
   async catalogos(actor: UsuarioSesion) {
     const [tipos, lotes, insumos, cursos] = await Promise.all([
-      this.db.query(
-        `SELECT id, nombre_tarea AS nombre, descripcion, color, consume_insumos
-           FROM tipos_tarea WHERE estado = 'ACTIVO' ORDER BY nombre_tarea`,
-      ),
+      this.tiposTarea(),
       this.db.query(
         `SELECT lote_id AS id, codigo_lote, nombre_lote, etapa, edad_meses, cantidad_arboles
            FROM v_lotes_edad ORDER BY nombre_lote`,
@@ -109,6 +107,19 @@ export class AgronomiaService {
       ),
     ]);
     return { tipos, lotes, insumos, cursos };
+  }
+
+  /**
+   * Tipos de tarea con la app que los registra (Producción o Sanidad) y los
+   * datos que el estudiante debe devolver, con su etiqueta. Lo leen también las
+   * apps móviles para armar el formulario de registro.
+   */
+  tiposTarea() {
+    return this.db.query(
+      `SELECT t.id, t.nombre_tarea AS nombre, t.descripcion, t.color, t.consume_insumos, t.app_registro,
+              ${camposDelTipo('t.id')} AS campos
+         FROM tipos_tarea t WHERE t.estado = 'ACTIVO' ORDER BY t.nombre_tarea`,
+    );
   }
 
   /** Estudiantes activos para asignar o inscribir (por curso, carrera o búsqueda). */
@@ -132,12 +143,29 @@ export class AgronomiaService {
 
   // --------------------------------------------------------- tareas propias
 
-  /** Tareas del usuario: las de hoy, las próximas y las vencidas sin terminar. */
+  /**
+   * Tareas del usuario: las de hoy, las próximas y las vencidas sin terminar.
+   * Cada una llega completa para la app que la registra: plantas, insumos,
+   * datos a devolver (con su etiqueta) y lo que ya se registró.
+   */
   misTareas(actor: UsuarioSesion) {
     return this.db.query(
       `SELECT t.id, t.estado, t.fecha_inicio::text AS fecha_inicio, t.fecha_fin::text AS fecha_fin,
-              tt.nombre_tarea AS tipo, tt.color, l.nombre_lote AS lote, p.titulo,
+              t.planificacion_id, t.tipo_tarea_id, tt.nombre_tarea AS tipo, tt.color, tt.app_registro,
+              t.lote_id, l.nombre_lote AS lote, p.titulo,
               coalesce(p.prioridad, 'MEDIA') AS prioridad,
+              CASE WHEN p.id IS NOT NULL THEN ${plantasDeActividad('p.id')}
+                   WHEN t.planta_id IS NOT NULL THEN (
+                     SELECT json_build_array(json_build_object('id', pl.id, 'codigo_planta', pl.codigo_planta,
+                              'fila', pl.fila, 'columna', pl.columna, 'estado_planta', pl.estado_planta))
+                       FROM plantas pl WHERE pl.id = t.planta_id)
+                   ELSE '[]' END AS plantas,
+              ${camposDelTipo('t.tipo_tarea_id')} AS campos,
+              (SELECT row_to_json(r) FROM (
+                 SELECT rg.id, rg.estado, rg.entero_1, rg.entero_2, rg.entero_3, rg.decimal_1::float8 AS decimal_1,
+                        rg.decimal_2::float8 AS decimal_2, rg.texto_1, rg.texto_2, rg.descripcion,
+                        rg.fecha_1::text AS fecha_1, rg.fecha_2::text AS fecha_2
+                   FROM registros rg WHERE rg.tarea_id = t.id ORDER BY rg.id DESC LIMIT 1) r) AS registro,
               to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio, to_char(p.hora_fin, 'HH24:MI') AS hora_fin,
               coalesce(p.observacion, t.observacion) AS observacion,
               coalesce((SELECT json_agg(json_build_object('insumo_id', i.id, 'nombre', i.nombre, 'unidad', i.unidad,
