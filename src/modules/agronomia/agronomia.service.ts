@@ -50,7 +50,7 @@ export class AgronomiaService {
       this.db.query(
         `SELECT p.id, p.titulo, p.fecha::text AS fecha, to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio,
                 to_char(p.hora_fin, 'HH24:MI') AS hora_fin, tt.nombre_tarea AS tipo, tt.color,
-                l.nombre_lote AS lote,
+                l.nombre_lote AS lote, p.prioridad,
                 (SELECT count(*)::int FROM tareas t WHERE t.planificacion_id = p.id AND t.estado <> 'CANCELADA') AS asignados,
                 (SELECT count(*)::int FROM tareas t WHERE t.planificacion_id = p.id AND t.estado = 'FINALIZADA') AS finalizadas
            FROM planificaciones p
@@ -58,7 +58,8 @@ export class AgronomiaService {
            JOIN lotes l ON l.id = p.lote_id
           WHERE p.estado = 'ACTIVA' AND p.fecha <= current_date + 1
             AND coalesce(p.fecha_fin, p.fecha) >= current_date
-          ORDER BY p.fecha, p.hora_inicio NULLS FIRST LIMIT 20`,
+          ORDER BY p.fecha, CASE p.prioridad WHEN 'ALTA' THEN 0 WHEN 'MEDIA' THEN 1 ELSE 2 END,
+                   p.hora_inicio NULLS FIRST LIMIT 20`,
       ),
       this.db.query(
         `SELECT e.lote_id AS id, e.nombre_lote, e.etapa, e.edad_meses, e.cantidad_arboles,
@@ -133,6 +134,7 @@ export class AgronomiaService {
     return this.db.query(
       `SELECT t.id, t.estado, t.fecha_inicio::text AS fecha_inicio, t.fecha_fin::text AS fecha_fin,
               tt.nombre_tarea AS tipo, tt.color, l.nombre_lote AS lote, p.titulo,
+              coalesce(p.prioridad, 'MEDIA') AS prioridad,
               to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio, to_char(p.hora_fin, 'HH24:MI') AS hora_fin,
               coalesce(p.observacion, t.observacion) AS observacion,
               coalesce((SELECT json_agg(json_build_object('insumo_id', i.id, 'nombre', i.nombre, 'unidad', i.unidad,

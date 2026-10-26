@@ -1,5 +1,5 @@
 -- =============================================================================
--- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 3
+-- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 4
 -- Solo toca tablas del módulo (lotes, plantas, tipos_tarea, tareas) y las del
 -- control de acceso que administra este proyecto (permisos, rol_permisos).
 -- No modifica tablas de otros módulos (registros, token_session, sensores…).
@@ -241,6 +241,7 @@ CREATE TABLE IF NOT EXISTS public.planificaciones (
   serie_id         uuid,                                  -- eventos repetidos comparten serie
   recomendacion_id integer REFERENCES public.recomendaciones(id) ON DELETE SET NULL,
   estado           public.planificaciones_estado_enum NOT NULL DEFAULT 'ACTIVA',
+  prioridad        public.prioridad_enum NOT NULL DEFAULT 'MEDIA',   -- la elige el docente
   observacion      text,
   creado_por       integer REFERENCES public.usuarios(id) ON DELETE SET NULL,
   CONSTRAINT chk_planif_fechas CHECK (fecha_fin IS NULL OR fecha_fin >= fecha),
@@ -252,6 +253,12 @@ CREATE INDEX IF NOT EXISTS idx_planif_lote  ON public.planificaciones (lote_id);
 CREATE INDEX IF NOT EXISTS idx_planif_serie ON public.planificaciones (serie_id);
 -- Compatibilidad con la versión 2 de este script (la fecha de alta está en auditoria)
 ALTER TABLE public.planificaciones DROP COLUMN IF EXISTS creado_at;
+-- Prioridad que elige el docente (versión 4). No confundir con «vencida», que la
+-- calcula el sistema a partir de las fechas y el estado de las tareas.
+ALTER TABLE public.planificaciones
+  ADD COLUMN IF NOT EXISTS prioridad public.prioridad_enum NOT NULL DEFAULT 'MEDIA';
+COMMENT ON COLUMN public.planificaciones.prioridad IS
+  'Prioridad elegida por el docente (ALTA, MEDIA, BAJA). La urgencia o el atraso los calcula el sistema.';
 
 -- -----------------------------------------------------------------------------
 -- 6. tareas = asignación de una planificación a un estudiante

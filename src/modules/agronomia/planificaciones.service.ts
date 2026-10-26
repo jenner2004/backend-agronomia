@@ -19,12 +19,18 @@ import { auditar, edadMesesSql, esAdmin, sumarDias, validarRango } from './comun
 /** Máximo de eventos que crea una repetición. */
 const MAX_REPETICIONES = 60;
 
+const textoHorario = (inicio?: string | null, fin?: string | null) =>
+  inicio ? `${inicio}${fin ? `–${fin}` : ''}` : 'todo el día';
+
+/** Las de prioridad alta primero (expresión SQL sobre planificaciones p). */
+const ORDEN_PRIORIDAD = `CASE p.prioridad WHEN 'ALTA' THEN 0 WHEN 'MEDIA' THEN 1 ELSE 2 END`;
+
 const SELECT_PLANIFICACION = `
   SELECT p.id, p.titulo, p.tipo_tarea_id, tt.nombre_tarea AS tipo, tt.color, tt.consume_insumos,
          p.lote_id, l.nombre_lote AS lote, p.planta_id, pl.codigo_planta AS planta,
          p.curso_id, c.nombre AS curso, p.fecha::text AS fecha, p.fecha_fin::text AS fecha_fin,
          to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio, to_char(p.hora_fin, 'HH24:MI') AS hora_fin,
-         p.serie_id, p.recomendacion_id, r.titulo AS recomendacion, p.estado, p.observacion,
+         p.serie_id, p.recomendacion_id, r.titulo AS recomendacion, p.estado, p.prioridad, p.observacion,
          u.nombres || ' ' || u.apellidos AS creado_por,
          coalesce((SELECT json_agg(json_build_object('insumo_id', i.id, 'nombre', i.nombre, 'unidad', i.unidad,
                                                      'cantidad', pi.cantidad_planificada::float8,
@@ -61,7 +67,7 @@ export class PlanificacionesService {
       `${SELECT_PLANIFICACION}
         WHERE p.estado = 'ACTIVA' AND p.fecha <= $2 AND coalesce(p.fecha_fin, p.fecha) >= $1
           AND ($3::int IS NULL OR p.lote_id = $3)
-        ORDER BY p.fecha, p.hora_inicio NULLS FIRST, p.id`,
+        ORDER BY p.fecha, ${ORDEN_PRIORIDAD}, p.hora_inicio NULLS FIRST, p.id`,
       [desde, hasta, loteId ?? null],
     );
   }
@@ -199,21 +205,30 @@ export class PlanificacionesService {
       }
       await this.validarEstudiantes(m, estudiantes);
 
+      // Sin prioridad elegida, la de la recomendación de la que sale (o MEDIA).
+      let prioridad: string = dto.prioridad ?? 'MEDIA';
+      if (!dto.prioridad && dto.recomendacion_id) {
+        const [rec] = await m.query(`SELECT prioridad FROM recomendaciones WHERE id = $1`, [dto.recomendacion_id]);
+        if (rec) prioridad = rec.prioridad;
+      }
+
       const ids: number[] = [];
       for (const fecha of fechas) {
         const [{ id }] = await m.query(
           `INSERT INTO planificaciones (titulo, tipo_tarea_id, lote_id, planta_id, curso_id, fecha, fecha_fin,
-                                        hora_inicio, hora_fin, serie_id, recomendacion_id, observacion, creado_por)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`,
+                                        hora_inicio, hora_fin, serie_id, recomendacion_id, observacion, creado_por,
+                                        prioridad)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id`,
           [
             dto.titulo, dto.tipo_tarea_id, dto.lote_id, dto.planta_id ?? null, dto.curso_id ?? null,
             fecha, duracion ? sumarDias(fecha, duracion) : null, dto.hora_inicio ?? null,
             dto.hora_fin ?? null, serieId, dto.recomendacion_id ?? null, dto.observacion ?? null, actor.sub,
+            prioridad,
           ],
         );
         await auditar(m, actor, {
           tabla: 'planificaciones', accion: 'INSERT', registroId: id,
-          descripcion: `Alta de la actividad «${dto.titulo}» del ${fecha} en el lote ${dto.lote_id}`
+          descripcion: `Alta de la actividad «${dto.titulo}» del ${fecha} en el lote ${dto.lote_id}, prioridad ${prioridad}`
             + (serieId ? ` (repetición ${ids.length + 1} de ${fechas.length})` : ''),
         });
         if (dto.insumos?.length) await this.guardarInsumos(m, id, dto.insumos);
@@ -240,11 +255,12 @@ export class PlanificacionesService {
       }
       this.validarHoras(horaInicio, horaFin);
 
+      const prioridad = dto.prioridad ?? actual.prioridad;
       await m.query(
         `UPDATE planificaciones SET titulo = $2, fecha = $3, fecha_fin = $4, hora_inicio = $5, hora_fin = $6,
-                observacion = $7 WHERE id = $1`,
+                observacion = $7, prioridad = $8 WHERE id = $1`,
         [id, dto.titulo ?? actual.titulo, fecha, fechaFin, horaInicio, horaFin,
-         dto.observacion === undefined ? actual.observacion : dto.observacion],
+         dto.observacion === undefined ? actual.observacion : dto.observacion, prioridad],
       );
       // Las asignaciones que aún no terminan se mueven con la actividad.
       const [, movidas]: [unknown, number] = await m.query(
@@ -259,6 +275,10 @@ export class PlanificacionesService {
       const insumosCambiaron = !!dto.insumos && firmaInsumos(dto.insumos) !== firmaInsumos(actual.insumos);
       const detalles = [
         fecha !== actual.fecha ? `fecha: ${actual.fecha} → ${fecha}` : '',
+        horaInicio !== actual.hora_inicio || horaFin !== actual.hora_fin
+          ? `horario: ${textoHorario(actual.hora_inicio, actual.hora_fin)} → ${textoHorario(horaInicio, horaFin)}`
+          : '',
+        prioridad !== actual.prioridad ? `prioridad: ${actual.prioridad} → ${prioridad}` : '',
         insumosCambiaron ? 'insumos planificados actualizados' : '',
         fecha !== actual.fecha && movidas ? `${movidas} asignaciones movidas` : '',
       ].filter(Boolean);
