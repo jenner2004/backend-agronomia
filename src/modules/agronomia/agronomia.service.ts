@@ -42,7 +42,8 @@ export class AgronomiaService {
                AND stock_actual <= stock_minimo)::int AS insumos_bajo_minimo,
            (SELECT count(*) FROM planificaciones p WHERE p.estado = 'ACTIVA'
                AND p.fecha BETWEEN current_date AND current_date + 7
-               AND NOT EXISTS (SELECT 1 FROM tareas t WHERE t.planificacion_id = p.id))::int AS sin_asignar`,
+               AND NOT EXISTS (SELECT 1 FROM tareas t WHERE t.planificacion_id = p.id))::int AS sin_asignar,
+           (SELECT count(*) FROM registros WHERE estado = 'REGISTRADO')::int AS por_revisar`,
       ),
       this.db.query(
         `SELECT tipo, nivel, titulo, detalle, referencia_id, lote_id, fecha::text AS fecha

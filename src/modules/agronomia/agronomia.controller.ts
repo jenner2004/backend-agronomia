@@ -34,11 +34,13 @@ import {
   EstadoTareaDto,
   EstudiantesCursoDto,
   FiltroReporteDto,
+  FiltroResultadosDto,
   MovimientoInsumoDto,
   RangoFechasDto,
   RecomendacionDto,
   RepartirTerrenoDto,
   RetirarDto,
+  ValidacionRegistroDto,
 } from './dto/agronomia.dto';
 import { AgronomiaService } from './agronomia.service';
 import { LotesService } from './lotes.service';
@@ -48,6 +50,7 @@ import { CursosService } from './cursos.service';
 import { RecomendacionesService } from './recomendaciones.service';
 import { ReportesService } from './reportes.service';
 import { TerrenosService } from './terrenos.service';
+import { ResultadosService } from './resultados.service';
 
 const enteroOpcional = new ParseIntPipe({ optional: true });
 
@@ -249,6 +252,33 @@ export class PlanificacionesController {
     @Query('serie', new DefaultValuePipe(false), ParseBoolPipe) serie: boolean,
   ) {
     return this.servicio.cancelar(req.user, id, serie);
+  }
+}
+
+/** Resultados que devuelven los estudiantes: verlos con etiquetas, validarlos o anularlos. */
+@UseGuards(SesionGuard, PermisosGuard)
+@RequierePermisos('AGRO_ACTIVIDADES')
+@Controller('agronomia')
+export class ResultadosController {
+  constructor(private readonly servicio: ResultadosService) {}
+
+  @Get('resultados')
+  listar(@Query() filtro: FiltroResultadosDto) {
+    return this.servicio.listar(filtro);
+  }
+
+  @Get('resultados/por-revisar')
+  porRevisar() {
+    return this.servicio.porRevisar();
+  }
+
+  @Patch('registros/:id/validacion')
+  validar(
+    @Req() req: RequestConUsuario,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: ValidacionRegistroDto,
+  ) {
+    return this.servicio.validar(req.user, id, dto);
   }
 }
 

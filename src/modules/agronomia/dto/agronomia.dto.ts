@@ -265,6 +265,39 @@ export class RetirarDto {
   motivo: string;
 }
 
+// ------------------------------------------------------------- resultados
+
+export const ESTADOS_REGISTRO = ['REGISTRADO', 'VALIDADO', 'ANULADO'] as const;
+
+/** Filtro de los resultados que devuelven los estudiantes. */
+export class FiltroResultadosDto {
+  @IsOptional()
+  @IsIn(ESTADOS_REGISTRO, { message: 'Estado de registro inválido' })
+  estado?: (typeof ESTADOS_REGISTRO)[number];
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  planificacion_id?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  lote_id?: number;
+}
+
+/** Validar o anular (con motivo) un registro; REGISTRADO lo devuelve a revisión. */
+export class ValidacionRegistroDto {
+  @IsIn(ESTADOS_REGISTRO, { message: 'Estado de registro inválido' })
+  estado: (typeof ESTADOS_REGISTRO)[number];
+
+  @Transform(limpiar)
+  @IsOptional()
+  @IsString()
+  @Length(3, 500, { message: 'El motivo debe tener entre 3 y 500 caracteres' })
+  motivo?: string;
+}
+
 /** Estado de un árbol o resiembra (nueva fecha de siembra). */
 export class ActualizarPlantaDto {
   @IsOptional()

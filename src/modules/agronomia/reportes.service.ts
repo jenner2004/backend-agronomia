@@ -32,6 +32,9 @@ const FILTRO_TAREAS = `
   AND ($4::int IS NULL OR EXISTS (SELECT 1 FROM curso_estudiantes ce
                                    WHERE ce.curso_id = $4 AND ce.estudiante_id = t.usuario_id))`;
 
+/** Terminada con su resultado validado por el docente (expresión SQL). */
+const VALIDADA = `(t.estado = 'FINALIZADA' AND EXISTS (SELECT 1 FROM registros rg WHERE rg.tarea_id = t.id AND rg.estado = 'VALIDADO'))`;
+
 export type Situacion = 'A_TIEMPO' | 'CON_ATRASO' | 'SIN_FECHA' | 'VENCIDA' | 'EN_CURSO' | 'CANCELADA';
 
 export interface Conteo {
@@ -44,6 +47,8 @@ export interface Conteo {
   canceladas: number;
   /** Terminadas (a tiempo + con atraso + sin fecha). */
   terminadas: number;
+  /** Terminadas con el resultado validado por el docente. */
+  validadas: number;
   /** Terminadas sobre las que ya debían estar hechas (sin canceladas ni en curso); null si no hay. */
   cumplimiento: number | null;
   /** A tiempo sobre las terminadas con fecha conocida; null si no hay. */
@@ -62,14 +67,15 @@ const CAMPO: Record<Situacion, keyof Conteo> = {
 const porcentaje = (parte: number, todo: number) => (todo ? Math.round((parte / todo) * 100) : null);
 
 /** Suma filas {situacion, n} en un conteo con sus porcentajes. */
-function contar(filas: { situacion: Situacion; n: number }[]): Conteo {
+function contar(filas: { situacion: Situacion; n: number; validada?: boolean | null }[]): Conteo {
   const c: Conteo = {
     total: 0, a_tiempo: 0, con_atraso: 0, sin_fecha: 0, vencidas: 0, en_curso: 0, canceladas: 0,
-    terminadas: 0, cumplimiento: null, puntualidad: null,
+    terminadas: 0, validadas: 0, cumplimiento: null, puntualidad: null,
   };
   for (const f of filas) {
     (c[CAMPO[f.situacion]] as number) += f.n;
     c.total += f.n;
+    if (f.validada) c.validadas += f.n;
   }
   c.terminadas = c.a_tiempo + c.con_atraso + c.sin_fecha;
   c.cumplimiento = porcentaje(c.terminadas, c.terminadas + c.vencidas);
@@ -78,7 +84,7 @@ function contar(filas: { situacion: Situacion; n: number }[]): Conteo {
 }
 
 /** Agrupa filas por una clave y cuenta cada grupo. */
-function agrupar<T extends { situacion: Situacion; n: number }, E extends object>(
+function agrupar<T extends { situacion: Situacion; n: number; validada?: boolean | null }, E extends object>(
   filas: T[],
   clave: keyof T,
   extra: (f: T) => E,
@@ -115,10 +121,10 @@ export class ReportesService {
   async cumplimiento(actor: UsuarioSesion, f: FiltroReporteDto) {
     const params = await this.validar(actor, f);
     const filas: {
-      situacion: Situacion; n: number; lote_id: number; lote: string;
+      situacion: Situacion; n: number; validada: boolean; lote_id: number; lote: string;
       tipo_id: number; tipo: string; color: string | null; prioridad: string;
     }[] = await this.db.query(
-      `SELECT ${SITUACION} AS situacion, count(*)::int AS n,
+      `SELECT ${SITUACION} AS situacion, count(*)::int AS n, ${VALIDADA} AS validada,
               t.lote_id, l.nombre_lote AS lote, t.tipo_tarea_id AS tipo_id, tt.nombre_tarea AS tipo, tt.color,
               coalesce(p.prioridad::text, 'MEDIA') AS prioridad
          FROM tareas t
@@ -126,7 +132,7 @@ export class ReportesService {
          JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id
          LEFT JOIN planificaciones p ON p.id = t.planificacion_id
         WHERE ${FILTRO_TAREAS}
-        GROUP BY 1, t.lote_id, l.nombre_lote, t.tipo_tarea_id, tt.nombre_tarea, tt.color, 8`,
+        GROUP BY 1, 3, t.lote_id, l.nombre_lote, t.tipo_tarea_id, tt.nombre_tarea, tt.color, 9`,
       params,
     );
     // Actividades del periodo que nadie tiene asignadas (no aplica al filtrar por curso).
@@ -261,7 +267,7 @@ export class ReportesService {
         params,
       ),
       this.db.query(
-        `SELECT ${SITUACION} AS situacion, count(*)::int AS n FROM tareas t WHERE ${FILTRO_TAREAS} GROUP BY 1`,
+        `SELECT ${SITUACION} AS situacion, count(*)::int AS n, ${VALIDADA} AS validada FROM tareas t WHERE ${FILTRO_TAREAS} GROUP BY 1, 3`,
         params,
       ),
     ]);
@@ -279,7 +285,7 @@ export class ReportesService {
     const params = await this.validar(actor, f);
     const filas: {
       id: number; nombres: string; apellidos: string; cedula: string; carrera: string | null;
-      situacion: Situacion | null; n: number;
+      situacion: Situacion | null; n: number; validada: boolean | null;
     }[] = await this.db.query(
         `WITH alcance AS (
            SELECT u.id FROM usuarios u
@@ -289,14 +295,14 @@ export class ReportesService {
                        ELSE EXISTS (SELECT 1 FROM curso_estudiantes ce JOIN cursos c ON c.id = ce.curso_id
                                      WHERE c.docente_id = $6 AND ce.estudiante_id = u.id) END
          )
-         SELECT u.id, u.nombres, u.apellidos, u.cedula, ca.nombre AS carrera, s.situacion, coalesce(s.n, 0)::int AS n
+         SELECT u.id, u.nombres, u.apellidos, u.cedula, ca.nombre AS carrera, s.situacion, coalesce(s.n, 0)::int AS n, s.validada
            FROM alcance a
            JOIN usuarios u ON u.id = a.id
            LEFT JOIN carreras ca ON ca.id = u.carrera_id
            LEFT JOIN LATERAL (
-             SELECT ${SITUACION} AS situacion, count(*)::int AS n
+             SELECT ${SITUACION} AS situacion, count(*)::int AS n, ${VALIDADA} AS validada
                FROM tareas t WHERE t.usuario_id = u.id AND ${FILTRO_TAREAS}
-              GROUP BY 1
+              GROUP BY 1, 3
            ) s ON true
           ORDER BY u.apellidos, u.nombres`,
         [...params, esAdmin(actor), actor.sub],

@@ -10,6 +10,7 @@ import {
   ReportesController,
   TerrenosController,
   PlantasController,
+  ResultadosController,
 } from './agronomia.controller';
 import { AgronomiaService } from './agronomia.service';
 import { LotesService } from './lotes.service';
@@ -19,6 +20,7 @@ import { CursosService } from './cursos.service';
 import { RecomendacionesService } from './recomendaciones.service';
 import { ReportesService } from './reportes.service';
 import { TerrenosService } from './terrenos.service';
+import { ResultadosService } from './resultados.service';
 
 /**
  * Gestión agronómica (tesis de García): lotes, calendario de actividades,
@@ -37,6 +39,7 @@ import { TerrenosService } from './terrenos.service';
     ReportesController,
     TerrenosController,
     PlantasController,
+    ResultadosController,
   ],
   providers: [
     AgronomiaService,
@@ -47,6 +50,7 @@ import { TerrenosService } from './terrenos.service';
     RecomendacionesService,
     ReportesService,
     TerrenosService,
+    ResultadosService,
   ],
 })
 export class AgronomiaModule {}
