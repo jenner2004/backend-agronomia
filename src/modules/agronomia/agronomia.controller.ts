@@ -31,6 +31,7 @@ import {
   CrearPlanificacionDto,
   CrearTerrenoDto,
   DescartarSugerenciaDto,
+  DiasReinspeccionDto,
   EstadoTareaDto,
   EstudiantesCursoDto,
   FiltroAfectacionesDto,
@@ -97,9 +98,15 @@ export class AgronomiaController {
     return this.servicio.misTareas(req.user);
   }
 
+  // Su estudiante o quien gestiona actividades (las apps la comprueban antes de registrarla).
+  @Get('tareas/:id')
+  tarea(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number) {
+    return this.servicio.tarea(req.user, id);
+  }
+
   @Patch('tareas/:id/estado')
   estadoTarea(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: EstadoTareaDto) {
-    return this.servicio.cambiarEstado(req.user, id, dto.estado);
+    return this.servicio.cambiarEstado(req.user, id, dto.estado, dto.fecha_finalizacion);
   }
 
   @Post('tareas/:id/insumos')
@@ -114,18 +121,20 @@ export class AgronomiaController {
 export class LotesController {
   constructor(private readonly servicio: LotesService) {}
 
+  @RequierePermisos('AGRO_LOTES', 'AGRO_CONSULTAR')
   @Get()
   listar() {
     return this.servicio.listar();
   }
 
+  @RequierePermisos('AGRO_LOTES', 'AGRO_CONSULTAR')
   @Get(':id')
   detalle(@Param('id', ParseIntPipe) id: number) {
     return this.servicio.detalle(id);
   }
 
-  // El calendario también necesita las plantas del lote elegido.
-  @RequierePermisos('AGRO_LOTES', 'AGRO_ACTIVIDADES')
+  // El calendario y las apps de Producción y Sanidad también necesitan las plantas del lote.
+  @RequierePermisos('AGRO_LOTES', 'AGRO_ACTIVIDADES', 'AGRO_CONSULTAR')
   @Get(':id/plantas')
   plantas(@Param('id', ParseIntPipe) id: number) {
     return this.servicio.plantas(id);
@@ -149,11 +158,13 @@ export class TerrenosController {
   constructor(private readonly servicio: TerrenosService) {}
 
   /** ?retirados=true incluye los terrenos retirados. */
+  @RequierePermisos('AGRO_LOTES', 'AGRO_CONSULTAR')
   @Get()
   listar(@Query('retirados', new DefaultValuePipe(false), ParseBoolPipe) retirados: boolean) {
     return this.servicio.listar(retirados);
   }
 
+  @RequierePermisos('AGRO_LOTES', 'AGRO_CONSULTAR')
   @Get(':id')
   obtener(@Param('id', ParseIntPipe) id: number) {
     return this.servicio.obtener(id);
@@ -278,7 +289,7 @@ export class ResultadosController {
   }
 
   /** Afectaciones que registró Sanidad (solo lectura; vacío si su tabla aún no existe). */
-  @RequierePermisos('AGRO_ACTIVIDADES', 'AGRO_LOTES')
+  @RequierePermisos('AGRO_ACTIVIDADES', 'AGRO_LOTES', 'AGRO_CONSULTAR')
   @Get('afectaciones')
   afectaciones(@Query() filtro: FiltroAfectacionesDto) {
     return this.sanidad.afectaciones(filtro);
@@ -300,6 +311,7 @@ export class ResultadosController {
 export class InsumosController {
   constructor(private readonly servicio: InsumosService) {}
 
+  @RequierePermisos('AGRO_INSUMOS', 'AGRO_CONSULTAR')
   @Get()
   listar() {
     return this.servicio.listar();
@@ -407,7 +419,21 @@ export class ReportesController {
 @RequierePermisos('AGRO_RECOMENDACIONES')
 @Controller('agronomia/recomendaciones')
 export class RecomendacionesController {
-  constructor(private readonly servicio: RecomendacionesService) {}
+  constructor(
+    private readonly servicio: RecomendacionesService,
+    private readonly sanidad: SanidadService,
+  ) {}
+
+  /** Cada cuántos días se sugiere reinspeccionar una afectación de Sanidad, por severidad. */
+  @Get('reinspeccion')
+  diasReinspeccion() {
+    return this.sanidad.diasReinspeccion();
+  }
+
+  @Put('reinspeccion')
+  guardarDiasReinspeccion(@Req() req: RequestConUsuario, @Body() dto: DiasReinspeccionDto) {
+    return this.sanidad.guardarDiasReinspeccion(req.user, dto.dias);
+  }
 
   @Get()
   listar() {

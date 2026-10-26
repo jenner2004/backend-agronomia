@@ -12,6 +12,40 @@ import { auditar, camposDelTipo, esAdmin, escaparLike, plantasDeActividad, termi
 /** Orden de avance de una tarea: no se puede retroceder. */
 const ORDEN_ESTADO: Record<string, number> = { PENDIENTE: 0, EN_PROCESO: 1, FINALIZADA: 2 };
 
+/** Una tarea completa para la app que la registra: plantas, insumos, datos a devolver y lo ya registrado. */
+const SELECT_TAREA = `
+       SELECT t.id, t.estado, t.usuario_id, trim(e.nombres || ' ' || e.apellidos) AS estudiante,
+              t.fecha_inicio::text AS fecha_inicio, t.fecha_fin::text AS fecha_fin,
+              t.planificacion_id, t.tipo_tarea_id, tt.nombre_tarea AS tipo, tt.color, tt.app_registro,
+              t.lote_id, l.nombre_lote AS lote, p.titulo,
+              coalesce(p.prioridad, 'MEDIA') AS prioridad,
+              CASE WHEN p.id IS NOT NULL THEN ${plantasDeActividad('p.id')}
+                   WHEN t.planta_id IS NOT NULL THEN (
+                     SELECT json_build_array(json_build_object('id', pl.id, 'codigo_planta', pl.codigo_planta,
+                              'fila', pl.fila, 'columna', pl.columna, 'estado_planta', pl.estado_planta))
+                       FROM plantas pl WHERE pl.id = t.planta_id)
+                   ELSE '[]' END AS plantas,
+              ${camposDelTipo('t.tipo_tarea_id')} AS campos,
+              (SELECT row_to_json(r) FROM (
+                 SELECT rg.id, rg.estado, rg.entero_1, rg.entero_2, rg.entero_3, rg.decimal_1::float8 AS decimal_1,
+                        rg.decimal_2::float8 AS decimal_2, rg.texto_1, rg.texto_2, rg.descripcion,
+                        rg.fecha_1::text AS fecha_1, rg.fecha_2::text AS fecha_2
+                   FROM registros rg WHERE rg.tarea_id = t.id ORDER BY rg.id DESC LIMIT 1) r) AS registro,
+              to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio, to_char(p.hora_fin, 'HH24:MI') AS hora_fin,
+              coalesce(p.observacion, t.observacion) AS observacion,
+              coalesce((SELECT json_agg(json_build_object('insumo_id', i.id, 'nombre', i.nombre, 'unidad', i.unidad,
+                                                          'planificado', pi.cantidad_planificada::float8,
+                                                          'usado', ti.cantidad_usada::float8) ORDER BY i.nombre)
+                          FROM planificacion_insumos pi
+                          JOIN insumos i ON i.id = pi.insumo_id
+                          LEFT JOIN tarea_insumos ti ON ti.tarea_id = t.id AND ti.insumo_id = i.id
+                         WHERE pi.planificacion_id = p.id), '[]') AS insumos
+         FROM tareas t
+         JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id
+         JOIN lotes l ON l.id = t.lote_id
+         JOIN usuarios e ON e.id = t.usuario_id
+         LEFT JOIN planificaciones p ON p.id = t.planificacion_id`;
+
 /**
  * Panel de decisiones rápidas, catálogos y lo que el estudiante hace con sus
  * tareas (cambiar el estado y registrar los insumos que gastó). La app móvil
@@ -150,41 +184,27 @@ export class AgronomiaService {
    */
   misTareas(actor: UsuarioSesion) {
     return this.db.query(
-      `SELECT t.id, t.estado, t.fecha_inicio::text AS fecha_inicio, t.fecha_fin::text AS fecha_fin,
-              t.planificacion_id, t.tipo_tarea_id, tt.nombre_tarea AS tipo, tt.color, tt.app_registro,
-              t.lote_id, l.nombre_lote AS lote, p.titulo,
-              coalesce(p.prioridad, 'MEDIA') AS prioridad,
-              CASE WHEN p.id IS NOT NULL THEN ${plantasDeActividad('p.id')}
-                   WHEN t.planta_id IS NOT NULL THEN (
-                     SELECT json_build_array(json_build_object('id', pl.id, 'codigo_planta', pl.codigo_planta,
-                              'fila', pl.fila, 'columna', pl.columna, 'estado_planta', pl.estado_planta))
-                       FROM plantas pl WHERE pl.id = t.planta_id)
-                   ELSE '[]' END AS plantas,
-              ${camposDelTipo('t.tipo_tarea_id')} AS campos,
-              (SELECT row_to_json(r) FROM (
-                 SELECT rg.id, rg.estado, rg.entero_1, rg.entero_2, rg.entero_3, rg.decimal_1::float8 AS decimal_1,
-                        rg.decimal_2::float8 AS decimal_2, rg.texto_1, rg.texto_2, rg.descripcion,
-                        rg.fecha_1::text AS fecha_1, rg.fecha_2::text AS fecha_2
-                   FROM registros rg WHERE rg.tarea_id = t.id ORDER BY rg.id DESC LIMIT 1) r) AS registro,
-              to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio, to_char(p.hora_fin, 'HH24:MI') AS hora_fin,
-              coalesce(p.observacion, t.observacion) AS observacion,
-              coalesce((SELECT json_agg(json_build_object('insumo_id', i.id, 'nombre', i.nombre, 'unidad', i.unidad,
-                                                          'planificado', pi.cantidad_planificada::float8,
-                                                          'usado', ti.cantidad_usada::float8) ORDER BY i.nombre)
-                          FROM planificacion_insumos pi
-                          JOIN insumos i ON i.id = pi.insumo_id
-                          LEFT JOIN tarea_insumos ti ON ti.tarea_id = t.id AND ti.insumo_id = i.id
-                         WHERE pi.planificacion_id = p.id), '[]') AS insumos
-         FROM tareas t
-         JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id
-         JOIN lotes l ON l.id = t.lote_id
-         LEFT JOIN planificaciones p ON p.id = t.planificacion_id
+      `${SELECT_TAREA}
         WHERE t.usuario_id = $1 AND t.estado <> 'CANCELADA'
           AND (t.estado <> 'FINALIZADA' OR t.fecha_fin >= current_date - 7)
           AND (t.fecha_inicio IS NULL OR t.fecha_inicio <= current_date + 14)
         ORDER BY t.fecha_inicio NULLS LAST, p.hora_inicio NULLS FIRST, t.id`,
       [actor.sub],
     );
+  }
+
+  /**
+   * Una tarea con el mismo detalle que «mis tareas» (la usan las apps de
+   * Producción y Sanidad para comprobar la tarea antes de registrarla).
+   * Solo la ve su estudiante o quien gestiona actividades.
+   */
+  async tarea(actor: UsuarioSesion, id: number) {
+    const [tarea] = await this.db.query(`${SELECT_TAREA} WHERE t.id = $1`, [id]);
+    if (!tarea) throw new NotFoundException('Tarea no encontrada');
+    if (tarea.usuario_id !== actor.sub && !actor.permisos.includes('AGRO_ACTIVIDADES')) {
+      throw new ForbiddenException('Esta tarea no está asignada a ti');
+    }
+    return tarea;
   }
 
   /** La tarea si es del usuario o si este puede gestionar actividades. */
@@ -198,18 +218,34 @@ export class AgronomiaService {
     return tarea as { id: number; usuario_id: number; estado: string };
   }
 
-  async cambiarEstado(actor: UsuarioSesion, id: number, estado: string) {
+  /**
+   * Avanza el estado de la tarea. `fechaFinalizacion` (opcional) es cuándo se
+   * terminó de verdad, para las apps que sincronizan sin conexión; si no llega,
+   * la base guarda la hora actual.
+   */
+  async cambiarEstado(actor: UsuarioSesion, id: number, estado: string, fechaFinalizacion?: string) {
+    if (fechaFinalizacion && estado !== 'FINALIZADA') {
+      throw new BadRequestException('fecha_finalizacion solo se envía al finalizar la tarea');
+    }
+    if (fechaFinalizacion && Date.parse(fechaFinalizacion) > Date.now() + 5 * 60_000) {
+      throw new BadRequestException('fecha_finalizacion no puede ser futura');
+    }
     return this.db.transaction(async (m) => {
       const tarea = await this.tareaAccesible(m, actor, id);
       if (ORDEN_ESTADO[estado] < ORDEN_ESTADO[tarea.estado]) {
         throw new BadRequestException('Una tarea no puede volver a un estado anterior');
       }
       if (estado !== tarea.estado) {
-        // fecha_finalizacion la registra el trigger trg_tareas_fecha_finalizacion.
-        await m.query(`UPDATE tareas SET estado = $2 WHERE id = $1`, [id, estado]);
+        // Sin fecha, fecha_finalizacion la registra el trigger trg_tareas_fecha_finalizacion.
+        await m.query(`UPDATE tareas SET estado = $2, fecha_finalizacion = $3 WHERE id = $1`, [
+          id,
+          estado,
+          fechaFinalizacion ?? null,
+        ]);
         await auditar(m, actor, {
           tabla: 'tareas', accion: 'UPDATE', registroId: id,
-          descripcion: `Estado de la tarea: ${tarea.estado} → ${estado}`,
+          descripcion: `Estado de la tarea: ${tarea.estado} → ${estado}`
+            + (fechaFinalizacion ? ` (terminada el ${fechaFinalizacion})` : ''),
         });
       }
       return { id, estado };
