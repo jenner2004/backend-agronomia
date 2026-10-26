@@ -253,9 +253,13 @@ export class PlanificacionesService {
         [id, fecha, fechaFin],
       );
       if (dto.insumos) await this.guardarInsumos(m, id, dto.insumos);
+      // El formulario siempre envía la lista; solo se menciona si cambió.
+      const firmaInsumos = (lista: { insumo_id: number; cantidad: number }[]) =>
+        lista.map((i) => `${i.insumo_id}:${Number(i.cantidad)}`).sort().join(',');
+      const insumosCambiaron = !!dto.insumos && firmaInsumos(dto.insumos) !== firmaInsumos(actual.insumos);
       const detalles = [
         fecha !== actual.fecha ? `fecha: ${actual.fecha} → ${fecha}` : '',
-        dto.insumos ? 'insumos planificados actualizados' : '',
+        insumosCambiaron ? 'insumos planificados actualizados' : '',
         fecha !== actual.fecha && movidas ? `${movidas} asignaciones movidas` : '',
       ].filter(Boolean);
       await auditar(m, actor, {
