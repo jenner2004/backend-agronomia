@@ -1,5 +1,5 @@
 -- =============================================================================
--- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 4
+-- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 5
 -- Solo toca tablas del módulo (lotes, plantas, tipos_tarea, tareas) y las del
 -- control de acceso que administra este proyecto (permisos, rol_permisos).
 -- No modifica tablas de otros módulos (registros, token_session, sensores…).
@@ -269,6 +269,11 @@ ALTER TABLE public.tareas
 -- Compatibilidad con la versión 2 de este script, que agregaba tareas.creado_at
 -- (la tabla original no la tiene; la fecha de alta está en auditoria)
 ALTER TABLE public.tareas DROP COLUMN IF EXISTS creado_at;
+-- Cuándo se marcó como FINALIZADA (versión 5). Es un dato del negocio: permite
+-- saber si se terminó a tiempo. La llena la API; NULL en las terminadas antes.
+ALTER TABLE public.tareas ADD COLUMN IF NOT EXISTS fecha_finalizacion timestamptz;
+COMMENT ON COLUMN public.tareas.fecha_finalizacion IS
+  'Momento en que la tarea pasó a FINALIZADA (lo registra la API; NULL en tareas terminadas antes de la versión 5).';
 COMMENT ON COLUMN public.tareas.usuario_id       IS 'Estudiante responsable de ejecutar la actividad.';
 COMMENT ON COLUMN public.tareas.asignado_por     IS 'Docente o administrador que asignó la actividad.';
 COMMENT ON COLUMN public.tareas.planificacion_id IS 'Evento del calendario del que sale esta asignación (NULL en tareas antiguas).';

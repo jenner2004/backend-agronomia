@@ -32,6 +32,11 @@ export function sumarDias(fecha: string, dias: number) {
 
 export const hoy = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Guayaquil' });
 
+/** Día (hora de Ecuador) en que se terminó la tarea con ese alias (expresión SQL). */
+export const diaFinalizacion = (t = 't') => `(${t}.fecha_finalizacion AT TIME ZONE 'America/Guayaquil')::date`;
+/** La tarea se terminó a más tardar en su fecha límite (expresión SQL; falsa si no se sabe cuándo). */
+export const terminadaATiempo = (t = 't') => `${diaFinalizacion(t)} <= ${t}.fecha_fin`;
+
 export interface EntradaAuditoria {
   tabla: string;
   accion: 'INSERT' | 'UPDATE' | 'DELETE';

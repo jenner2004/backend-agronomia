@@ -30,6 +30,7 @@ import {
   DescartarSugerenciaDto,
   EstadoTareaDto,
   EstudiantesCursoDto,
+  FiltroReporteDto,
   MovimientoInsumoDto,
   RangoFechasDto,
   RecomendacionDto,
@@ -40,6 +41,7 @@ import { PlanificacionesService } from './planificaciones.service';
 import { InsumosService } from './insumos.service';
 import { CursosService } from './cursos.service';
 import { RecomendacionesService } from './recomendaciones.service';
+import { ReportesService } from './reportes.service';
 
 const enteroOpcional = new ParseIntPipe({ optional: true });
 
@@ -256,6 +258,38 @@ export class CursosController {
     @Body() dto: EstudiantesCursoDto,
   ) {
     return this.servicio.inscribir(req.user, id, dto.estudiantes);
+  }
+}
+
+@UseGuards(SesionGuard, PermisosGuard)
+@RequierePermisos('AGRO_REPORTES')
+@Controller('agronomia/reportes')
+export class ReportesController {
+  constructor(private readonly servicio: ReportesService) {}
+
+  @Get('cumplimiento')
+  cumplimiento(@Req() req: RequestConUsuario, @Query() filtro: FiltroReporteDto) {
+    return this.servicio.cumplimiento(req.user, filtro);
+  }
+
+  @Get('insumos')
+  insumos(@Req() req: RequestConUsuario, @Query() filtro: FiltroReporteDto) {
+    return this.servicio.insumos(req.user, filtro);
+  }
+
+  @Get('lote')
+  lote(@Req() req: RequestConUsuario, @Query() filtro: FiltroReporteDto) {
+    return this.servicio.lote(req.user, filtro);
+  }
+
+  @Get('estudiantes')
+  estudiantes(@Req() req: RequestConUsuario, @Query() filtro: FiltroReporteDto) {
+    return this.servicio.estudiantes(req.user, filtro);
+  }
+
+  @Get('recomendaciones')
+  recomendaciones(@Req() req: RequestConUsuario, @Query() filtro: FiltroReporteDto) {
+    return this.servicio.recomendaciones(req.user, filtro);
   }
 }
 

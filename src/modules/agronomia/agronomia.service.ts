@@ -7,7 +7,7 @@ import {
 import { DataSource, EntityManager } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { ConsumoInsumoDto } from './dto/agronomia.dto';
-import { auditar, esAdmin, escaparLike } from './comun';
+import { auditar, esAdmin, escaparLike, terminadaATiempo } from './comun';
 
 /** Orden de avance de una tarea: no se puede retroceder. */
 const ORDEN_ESTADO: Record<string, number> = { PENDIENTE: 0, EN_PROCESO: 1, FINALIZADA: 2 };
@@ -33,6 +33,9 @@ export class AgronomiaService {
                AND fecha_fin < current_date)::int AS tareas_vencidas,
            (SELECT count(*) FROM tareas WHERE estado = 'FINALIZADA'
                AND fecha_fin BETWEEN date_trunc('month', current_date) AND current_date)::int AS finalizadas_mes,
+           (SELECT count(*) FROM tareas WHERE estado = 'FINALIZADA'
+               AND fecha_fin BETWEEN date_trunc('month', current_date) AND current_date
+               AND ${terminadaATiempo('tareas')})::int AS a_tiempo_mes,
            (SELECT count(*) FROM tareas WHERE estado <> 'CANCELADA'
                AND fecha_fin BETWEEN date_trunc('month', current_date) AND current_date)::int AS programadas_mes,
            (SELECT count(*) FROM insumos WHERE estado = 'ACTIVO' AND stock_minimo > 0
@@ -174,7 +177,13 @@ export class AgronomiaService {
         throw new BadRequestException('Una tarea no puede volver a un estado anterior');
       }
       if (estado !== tarea.estado) {
-        await m.query(`UPDATE tareas SET estado = $2 WHERE id = $1`, [id, estado]);
+        // Al terminarla se guarda cuándo, para saber si fue a tiempo (reportes y panel).
+        await m.query(
+          `UPDATE tareas SET estado = $2::tareas_estado_enum,
+                  fecha_finalizacion = CASE WHEN $2::text = 'FINALIZADA' THEN now() ELSE fecha_finalizacion END
+            WHERE id = $1`,
+          [id, estado],
+        );
         await auditar(m, actor, {
           tabla: 'tareas', accion: 'UPDATE', registroId: id,
           descripcion: `Estado de la tarea: ${tarea.estado} → ${estado}`,

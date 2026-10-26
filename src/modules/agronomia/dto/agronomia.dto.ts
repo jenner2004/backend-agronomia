@@ -62,6 +62,14 @@ export class RangoFechasDto {
   lote_id?: number;
 }
 
+/** Filtros comunes de los reportes. */
+export class FiltroReporteDto extends RangoFechasDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  curso_id?: number;
+}
+
 // ------------------------------------------------------------------ lotes
 
 export class CrearLoteDto {
