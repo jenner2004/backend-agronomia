@@ -7,7 +7,7 @@ import {
 import { DataSource, EntityManager } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { ConsumoInsumoDto } from './dto/agronomia.dto';
-import { esAdmin, escaparLike } from './comun';
+import { auditar, esAdmin, escaparLike } from './comun';
 
 /** Orden de avance de una tarea: no se puede retroceder. */
 const ORDEN_ESTADO: Record<string, number> = { PENDIENTE: 0, EN_PROCESO: 1, FINALIZADA: 2 };
@@ -166,12 +166,20 @@ export class AgronomiaService {
   }
 
   async cambiarEstado(actor: UsuarioSesion, id: number, estado: string) {
-    const tarea = await this.tareaAccesible(this.db, actor, id);
-    if (ORDEN_ESTADO[estado] < ORDEN_ESTADO[tarea.estado]) {
-      throw new BadRequestException('Una tarea no puede volver a un estado anterior');
-    }
-    await this.db.query(`UPDATE tareas SET estado = $2 WHERE id = $1`, [id, estado]);
-    return { id, estado };
+    return this.db.transaction(async (m) => {
+      const tarea = await this.tareaAccesible(m, actor, id);
+      if (ORDEN_ESTADO[estado] < ORDEN_ESTADO[tarea.estado]) {
+        throw new BadRequestException('Una tarea no puede volver a un estado anterior');
+      }
+      if (estado !== tarea.estado) {
+        await m.query(`UPDATE tareas SET estado = $2 WHERE id = $1`, [id, estado]);
+        await auditar(m, actor, {
+          tabla: 'tareas', accion: 'UPDATE', registroId: id,
+          descripcion: `Estado de la tarea: ${tarea.estado} → ${estado}`,
+        });
+      }
+      return { id, estado };
+    });
   }
 
   /**
@@ -222,6 +230,12 @@ export class AgronomiaService {
           ],
         );
       }
+      await auditar(m, actor, {
+        tabla: 'tarea_insumos', accion: previo ? 'UPDATE' : 'INSERT', registroId: tareaInsumoId,
+        descripcion: previo
+          ? `Tarea ${id}: consumo de ${insumo.nombre} corregido de ${previo.usado} a ${dto.cantidad_usada} ${insumo.unidad}`
+          : `Tarea ${id}: consumo de ${dto.cantidad_usada} ${insumo.unidad} de ${insumo.nombre}`,
+      });
       return { tarea_id: id, insumo_id: dto.insumo_id, cantidad_usada: dto.cantidad_usada };
     });
   }

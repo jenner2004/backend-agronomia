@@ -112,13 +112,13 @@ export class LotesController {
   }
 
   @Post()
-  crear(@Body() dto: CrearLoteDto) {
-    return this.servicio.crear(dto);
+  crear(@Req() req: RequestConUsuario, @Body() dto: CrearLoteDto) {
+    return this.servicio.crear(req.user, dto);
   }
 
   @Put(':id')
-  actualizar(@Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarLoteDto) {
-    return this.servicio.actualizar(id, dto);
+  actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarLoteDto) {
+    return this.servicio.actualizar(req.user, id, dto);
   }
 }
 
@@ -154,8 +154,12 @@ export class PlanificacionesController {
   }
 
   @Put(':id')
-  actualizar(@Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarPlanificacionDto) {
-    return this.servicio.actualizar(id, dto);
+  actualizar(
+    @Req() req: RequestConUsuario,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: ActualizarPlanificacionDto,
+  ) {
+    return this.servicio.actualizar(req.user, id, dto);
   }
 
   @Put(':id/asignaciones')
@@ -170,10 +174,11 @@ export class PlanificacionesController {
   /** ?serie=true cancela también las siguientes actividades de la misma repetición. */
   @Patch(':id/cancelar')
   cancelar(
+    @Req() req: RequestConUsuario,
     @Param('id', ParseIntPipe) id: number,
     @Query('serie', new DefaultValuePipe(false), ParseBoolPipe) serie: boolean,
   ) {
-    return this.servicio.cancelar(id, serie);
+    return this.servicio.cancelar(req.user, id, serie);
   }
 }
 
@@ -194,8 +199,8 @@ export class InsumosController {
   }
 
   @Put(':id')
-  actualizar(@Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarInsumoDto) {
-    return this.servicio.actualizar(id, dto);
+  actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarInsumoDto) {
+    return this.servicio.actualizar(req.user, id, dto);
   }
 
   @Get(':id/movimientos')
@@ -266,12 +271,12 @@ export class RecomendacionesController {
   }
 
   @Post()
-  crear(@Body() dto: RecomendacionDto) {
-    return this.servicio.crear(dto);
+  crear(@Req() req: RequestConUsuario, @Body() dto: RecomendacionDto) {
+    return this.servicio.crear(req.user, dto);
   }
 
   @Put(':id')
-  actualizar(@Param('id', ParseIntPipe) id: number, @Body() dto: RecomendacionDto) {
-    return this.servicio.actualizar(id, dto);
+  actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: RecomendacionDto) {
+    return this.servicio.actualizar(req.user, id, dto);
   }
 }

@@ -1,7 +1,8 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
+import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { CrearLoteDto } from './dto/agronomia.dto';
-import { edadMesesSql, hoy } from './comun';
+import { auditar, edadMesesSql, hoy } from './comun';
 
 const COLUMNAS_LOTE = `
   l.id, l.codigo_lote, l.nombre_lote, l.ubicacion, l.area_hectareas::float8 AS area_hectareas,
@@ -111,41 +112,58 @@ export class LotesService {
     return { fecha: null, anios: dto.edad_anios ?? 0, meses: dto.edad_meses ?? 0, estimada: true };
   }
 
-  async crear(dto: CrearLoteDto) {
+  async crear(actor: UsuarioSesion, dto: CrearLoteDto) {
     const f = this.fechaSiembra(dto);
-    const [{ id }] = await this.db.query(
-      `INSERT INTO lotes (codigo_lote, nombre_lote, ubicacion, area_hectareas, etapa, cantidad_arboles,
-                          fecha_siembra, fecha_siembra_estimada, variedad)
-       VALUES ($1, $2, $3, $4, $5, $6,
-               CASE WHEN $10 THEN (current_date - make_interval(years => $8, months => $9))::date
-                    ELSE $7::date END,
-               $10, $11)
-       RETURNING id`,
-      [
-        dto.codigo_lote, dto.nombre_lote, dto.ubicacion ?? null, dto.area_hectareas ?? null,
-        dto.etapa, dto.cantidad_arboles ?? null, f.fecha, f.anios, f.meses, f.estimada,
-        dto.variedad ?? null,
-      ],
-    );
+    const id = await this.db.transaction(async (m) => {
+      const [{ id }] = await m.query(
+        `INSERT INTO lotes (codigo_lote, nombre_lote, ubicacion, area_hectareas, etapa, cantidad_arboles,
+                            fecha_siembra, fecha_siembra_estimada, variedad)
+         VALUES ($1, $2, $3, $4, $5, $6,
+                 CASE WHEN $10 THEN (current_date - make_interval(years => $8, months => $9))::date
+                      ELSE $7::date END,
+                 $10, $11)
+         RETURNING id`,
+        [
+          dto.codigo_lote, dto.nombre_lote, dto.ubicacion ?? null, dto.area_hectareas ?? null,
+          dto.etapa, dto.cantidad_arboles ?? null, f.fecha, f.anios, f.meses, f.estimada,
+          dto.variedad ?? null,
+        ],
+      );
+      await auditar(m, actor, {
+        tabla: 'lotes', accion: 'INSERT', registroId: id,
+        descripcion: `Alta del lote ${dto.codigo_lote} «${dto.nombre_lote}» (${dto.etapa})`,
+      });
+      return id as number;
+    });
     return this.obtener(id);
   }
 
-  async actualizar(id: number, dto: CrearLoteDto & { estado?: string }) {
-    await this.obtener(id);
+  async actualizar(actor: UsuarioSesion, id: number, dto: CrearLoteDto & { estado?: string }) {
+    const actual = await this.obtener(id);
     const f = this.fechaSiembra(dto);
-    await this.db.query(
-      `UPDATE lotes SET codigo_lote = $2, nombre_lote = $3, ubicacion = $4, area_hectareas = $5,
-              etapa = $6, cantidad_arboles = $7,
-              fecha_siembra = CASE WHEN $11 THEN (current_date - make_interval(years => $9, months => $10))::date
-                                   ELSE $8::date END,
-              fecha_siembra_estimada = $11, variedad = $12, estado = coalesce($13::lotes_estado_enum, estado)
-        WHERE id = $1`,
-      [
-        id, dto.codigo_lote, dto.nombre_lote, dto.ubicacion ?? null, dto.area_hectareas ?? null,
-        dto.etapa, dto.cantidad_arboles ?? null, f.fecha, f.anios, f.meses, f.estimada,
-        dto.variedad ?? null, dto.estado ?? null,
-      ],
-    );
+    await this.db.transaction(async (m) => {
+      await m.query(
+        `UPDATE lotes SET codigo_lote = $2, nombre_lote = $3, ubicacion = $4, area_hectareas = $5,
+                etapa = $6, cantidad_arboles = $7,
+                fecha_siembra = CASE WHEN $11 THEN (current_date - make_interval(years => $9, months => $10))::date
+                                     ELSE $8::date END,
+                fecha_siembra_estimada = $11, variedad = $12, estado = coalesce($13::lotes_estado_enum, estado)
+          WHERE id = $1`,
+        [
+          id, dto.codigo_lote, dto.nombre_lote, dto.ubicacion ?? null, dto.area_hectareas ?? null,
+          dto.etapa, dto.cantidad_arboles ?? null, f.fecha, f.anios, f.meses, f.estimada,
+          dto.variedad ?? null, dto.estado ?? null,
+        ],
+      );
+      const cambios = [
+        dto.etapa !== actual.etapa ? `etapa: ${actual.etapa} → ${dto.etapa}` : '',
+        dto.estado && dto.estado !== actual.estado ? `estado: ${actual.estado} → ${dto.estado}` : '',
+      ].filter(Boolean);
+      await auditar(m, actor, {
+        tabla: 'lotes', accion: 'UPDATE', registroId: id,
+        descripcion: `Cambio del lote ${dto.codigo_lote} «${dto.nombre_lote}»${cambios.length ? ` (${cambios.join('; ')})` : ''}`,
+      });
+    });
     return this.obtener(id);
   }
 }

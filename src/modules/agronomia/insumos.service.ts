@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { DataSource } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { ActualizarInsumoDto, CrearInsumoDto, MovimientoInsumoDto } from './dto/agronomia.dto';
+import { auditar } from './comun';
 
 const COLUMNAS_INSUMO = `
   i.id, i.nombre, i.categoria, i.unidad, i.stock_actual::float8 AS stock_actual,
@@ -42,20 +43,31 @@ export class InsumosService {
           [id, dto.stock_inicial, actor.sub],
         );
       }
+      await auditar(m, actor, {
+        tabla: 'insumos', accion: 'INSERT', registroId: id,
+        descripcion: `Alta del insumo «${dto.nombre}» con stock inicial de ${dto.stock_inicial ?? 0} ${dto.unidad}`,
+      });
       return id as number;
     });
     return this.obtener(id);
   }
 
-  async actualizar(id: number, dto: ActualizarInsumoDto) {
-    await this.obtener(id);
-    await this.db.query(
-      `UPDATE insumos SET nombre = coalesce($2, nombre), categoria = coalesce($3::insumos_categoria_enum, categoria),
-              unidad = coalesce($4, unidad), stock_minimo = coalesce($5, stock_minimo),
-              estado = coalesce($6::insumos_estado_enum, estado)
-        WHERE id = $1`,
-      [id, dto.nombre ?? null, dto.categoria ?? null, dto.unidad ?? null, dto.stock_minimo ?? null, dto.estado ?? null],
-    );
+  async actualizar(actor: UsuarioSesion, id: number, dto: ActualizarInsumoDto) {
+    const actual = await this.obtener(id);
+    await this.db.transaction(async (m) => {
+      await m.query(
+        `UPDATE insumos SET nombre = coalesce($2, nombre), categoria = coalesce($3::insumos_categoria_enum, categoria),
+                unidad = coalesce($4, unidad), stock_minimo = coalesce($5, stock_minimo),
+                estado = coalesce($6::insumos_estado_enum, estado)
+          WHERE id = $1`,
+        [id, dto.nombre ?? null, dto.categoria ?? null, dto.unidad ?? null, dto.stock_minimo ?? null, dto.estado ?? null],
+      );
+      const estado = dto.estado && dto.estado !== actual.estado ? ` (estado: ${actual.estado} → ${dto.estado})` : '';
+      await auditar(m, actor, {
+        tabla: 'insumos', accion: 'UPDATE', registroId: id,
+        descripcion: `Cambio del insumo «${dto.nombre ?? actual.nombre}»${estado}`,
+      });
+    });
     return this.obtener(id);
   }
 
@@ -63,7 +75,7 @@ export class InsumosService {
   async movimiento(actor: UsuarioSesion, id: number, dto: MovimientoInsumoDto) {
     await this.db.transaction(async (m) => {
       const [insumo] = await m.query(
-        `SELECT stock_actual::float8 AS stock, unidad FROM insumos WHERE id = $1 FOR UPDATE`,
+        `SELECT nombre, stock_actual::float8 AS stock, unidad FROM insumos WHERE id = $1 FOR UPDATE`,
         [id],
       );
       if (!insumo) throw new NotFoundException('Insumo no encontrado');
@@ -82,11 +94,17 @@ export class InsumosService {
         observacion = `Ajuste de ${insumo.stock} a ${nuevo} ${insumo.unidad}${observacion ? `: ${observacion}` : ''}`;
       }
       await m.query(`UPDATE insumos SET stock_actual = $2 WHERE id = $1`, [id, nuevo]);
-      await m.query(
+      const [{ id: movimientoId }] = await m.query(
         `INSERT INTO movimientos_insumo (insumo_id, tipo, cantidad, usuario_id, observacion)
-         VALUES ($1, $2, $3, $4, $5)`,
+         VALUES ($1, $2, $3, $4, $5) RETURNING id`,
         [id, dto.tipo, cantidad, actor.sub, observacion],
       );
+      await auditar(m, actor, {
+        tabla: 'movimientos_insumo', accion: 'INSERT', registroId: movimientoId,
+        descripcion: dto.tipo === 'ENTRADA'
+          ? `Entrada de ${cantidad} ${insumo.unidad} de ${insumo.nombre}`
+          : `Ajuste de ${insumo.nombre}: stock de ${insumo.stock} a ${nuevo} ${insumo.unidad}`,
+      });
     });
     return this.obtener(id);
   }

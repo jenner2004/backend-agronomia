@@ -7,7 +7,7 @@ import {
 import { DataSource } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { CrearCursoDto } from './dto/agronomia.dto';
-import { esAdmin } from './comun';
+import { auditar, esAdmin } from './comun';
 
 const SELECT_CURSO = `
   SELECT c.id, c.nombre, c.carrera_id, ca.nombre AS carrera, c.periodo, c.semestre, c.paralelo,
@@ -44,22 +44,37 @@ export class CursosService {
   }
 
   async crear(actor: UsuarioSesion, dto: CrearCursoDto) {
-    const [{ id }] = await this.db.query(
-      `INSERT INTO cursos (nombre, carrera_id, periodo, semestre, paralelo, docente_id)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-      [dto.nombre, dto.carrera_id, dto.periodo, dto.semestre ?? null, dto.paralelo ?? null, actor.sub],
-    );
+    const id = await this.db.transaction(async (m) => {
+      const [{ id }] = await m.query(
+        `INSERT INTO cursos (nombre, carrera_id, periodo, semestre, paralelo, docente_id)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+        [dto.nombre, dto.carrera_id, dto.periodo, dto.semestre ?? null, dto.paralelo ?? null, actor.sub],
+      );
+      await auditar(m, actor, {
+        tabla: 'cursos', accion: 'INSERT', registroId: id,
+        descripcion: `Alta del curso «${dto.nombre}» (${dto.periodo})`,
+      });
+      return id as number;
+    });
     return this.propio(actor, id);
   }
 
   async actualizar(actor: UsuarioSesion, id: number, dto: CrearCursoDto & { activo?: boolean }) {
-    await this.propio(actor, id);
-    await this.db.query(
-      `UPDATE cursos SET nombre = $2, carrera_id = $3, periodo = $4, semestre = $5, paralelo = $6,
-              activo = coalesce($7, activo)
-        WHERE id = $1`,
-      [id, dto.nombre, dto.carrera_id, dto.periodo, dto.semestre ?? null, dto.paralelo ?? null, dto.activo ?? null],
-    );
+    const actual = await this.propio(actor, id);
+    await this.db.transaction(async (m) => {
+      await m.query(
+        `UPDATE cursos SET nombre = $2, carrera_id = $3, periodo = $4, semestre = $5, paralelo = $6,
+                activo = coalesce($7, activo)
+          WHERE id = $1`,
+        [id, dto.nombre, dto.carrera_id, dto.periodo, dto.semestre ?? null, dto.paralelo ?? null, dto.activo ?? null],
+      );
+      const activacion =
+        dto.activo === undefined || dto.activo === actual.activo ? '' : dto.activo ? ' (reactivado)' : ' (desactivado)';
+      await auditar(m, actor, {
+        tabla: 'cursos', accion: 'UPDATE', registroId: id,
+        descripcion: `Cambio del curso «${dto.nombre}»${activacion}`,
+      });
+    });
     return this.propio(actor, id);
   }
 
@@ -87,15 +102,22 @@ export class CursosService {
       }
     }
     await this.db.transaction(async (m) => {
-      await m.query(
-        `DELETE FROM curso_estudiantes WHERE curso_id = $1 AND NOT (estudiante_id = ANY($2))`,
+      const [quitados] = await m.query(
+        `DELETE FROM curso_estudiantes WHERE curso_id = $1 AND NOT (estudiante_id = ANY($2))
+         RETURNING estudiante_id`,
         [id, ids],
       );
-      await m.query(
+      const agregados: unknown[] = await m.query(
         `INSERT INTO curso_estudiantes (curso_id, estudiante_id)
-         SELECT $1, unnest($2::int[]) ON CONFLICT DO NOTHING`,
+         SELECT $1, unnest($2::int[]) ON CONFLICT DO NOTHING RETURNING estudiante_id`,
         [id, ids],
       );
+      if (quitados.length || agregados.length) {
+        await auditar(m, actor, {
+          tabla: 'curso_estudiantes', accion: 'UPDATE', registroId: id,
+          descripcion: `Inscritos del curso «${curso.nombre}»: ${agregados.length} agregados, ${quitados.length} quitados`,
+        });
+      }
     });
     return this.estudiantes(actor, id);
   }

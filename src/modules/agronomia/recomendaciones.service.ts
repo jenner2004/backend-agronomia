@@ -1,6 +1,8 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
+import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { RecomendacionDto } from './dto/agronomia.dto';
+import { auditar } from './comun';
 
 const SELECT_RECOMENDACION = `
   SELECT r.id, r.titulo, r.descripcion, r.tipo_tarea_id, tt.nombre_tarea AS tipo, tt.color,
@@ -37,27 +39,42 @@ export class RecomendacionesService {
     ];
   }
 
-  async crear(dto: RecomendacionDto) {
+  async crear(actor: UsuarioSesion, dto: RecomendacionDto) {
     this.validar(dto);
-    const [{ id }] = await this.db.query(
-      `INSERT INTO recomendaciones (titulo, descripcion, tipo_tarea_id, etapa_lote, edad_min_meses, edad_max_meses,
-                                    mes_inicio, mes_fin, frecuencia_dias, prioridad, fuente, activo)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
-      this.valores(dto),
-    );
+    const id = await this.db.transaction(async (m) => {
+      const [{ id }] = await m.query(
+        `INSERT INTO recomendaciones (titulo, descripcion, tipo_tarea_id, etapa_lote, edad_min_meses, edad_max_meses,
+                                      mes_inicio, mes_fin, frecuencia_dias, prioridad, fuente, activo)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
+        this.valores(dto),
+      );
+      await auditar(m, actor, {
+        tabla: 'recomendaciones', accion: 'INSERT', registroId: id,
+        descripcion: `Alta de la recomendación «${dto.titulo}»`,
+      });
+      return id as number;
+    });
     return this.obtener(id);
   }
 
-  async actualizar(id: number, dto: RecomendacionDto) {
+  async actualizar(actor: UsuarioSesion, id: number, dto: RecomendacionDto) {
     this.validar(dto);
-    await this.obtener(id);
-    await this.db.query(
-      `UPDATE recomendaciones SET titulo = $2, descripcion = $3, tipo_tarea_id = $4, etapa_lote = $5,
-              edad_min_meses = $6, edad_max_meses = $7, mes_inicio = $8, mes_fin = $9, frecuencia_dias = $10,
-              prioridad = $11, fuente = $12, activo = $13
-        WHERE id = $1`,
-      [id, ...this.valores(dto)],
-    );
+    const actual = await this.obtener(id);
+    await this.db.transaction(async (m) => {
+      await m.query(
+        `UPDATE recomendaciones SET titulo = $2, descripcion = $3, tipo_tarea_id = $4, etapa_lote = $5,
+                edad_min_meses = $6, edad_max_meses = $7, mes_inicio = $8, mes_fin = $9, frecuencia_dias = $10,
+                prioridad = $11, fuente = $12, activo = $13
+          WHERE id = $1`,
+        [id, ...this.valores(dto)],
+      );
+      const activo = dto.activo ?? true;
+      const activacion = activo === actual.activo ? '' : activo ? ' (reactivada)' : ' (desactivada)';
+      await auditar(m, actor, {
+        tabla: 'recomendaciones', accion: 'UPDATE', registroId: id,
+        descripcion: `Cambio de la recomendación «${dto.titulo}»${activacion}`,
+      });
+    });
     return this.obtener(id);
   }
 }
