@@ -1,7 +1,8 @@
 -- =============================================================================
--- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 6
+-- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 7
 -- Solo toca tablas del módulo (lotes, plantas, tipos_tarea, tareas) y las del
--- control de acceso que administra este proyecto (permisos, rol_permisos).
+-- control de acceso que administra este proyecto (permisos, rol_permisos; y solo
+-- índices en carrera_permisos, usuario_permisos y usuarios).
 -- No modifica tablas de otros módulos (registros, token_session, sensores…).
 -- Solo AGREGA columnas, tablas, vistas, restricciones, datos y un trigger en tareas.
 -- No borra nada del grupo.
@@ -448,5 +449,48 @@ SELECT r.id, p.id FROM public.roles r, public.permisos p
  WHERE r.nombre_rol = 'DOCENTE'
    AND p.codigo IN ('AGRO_INSUMOS', 'AGRO_CURSOS', 'AGRO_RECOMENDACIONES', 'AGRO_DASHBOARD')
 ON CONFLICT DO NOTHING;
+
+-- -----------------------------------------------------------------------------
+-- 11. Ajustes de la versión 7 (revisión de la base del 26/10)
+-- -----------------------------------------------------------------------------
+-- Estados obligatorios con su valor por defecto (antes aceptaban NULL).
+UPDATE public.tareas      SET estado = 'PENDIENTE'    WHERE estado IS NULL;
+UPDATE public.lotes       SET estado = 'ACTIVO'       WHERE estado IS NULL;
+UPDATE public.tipos_tarea SET estado = 'ACTIVO'       WHERE estado IS NULL;
+UPDATE public.plantas     SET estado_planta = 'ACTIVA' WHERE estado_planta IS NULL;
+ALTER TABLE public.tareas      ALTER COLUMN estado SET DEFAULT 'PENDIENTE', ALTER COLUMN estado SET NOT NULL;
+ALTER TABLE public.lotes       ALTER COLUMN estado SET DEFAULT 'ACTIVO', ALTER COLUMN estado SET NOT NULL;
+ALTER TABLE public.tipos_tarea ALTER COLUMN estado SET DEFAULT 'ACTIVO', ALTER COLUMN estado SET NOT NULL;
+ALTER TABLE public.plantas     ALTER COLUMN estado_planta SET DEFAULT 'ACTIVA', ALTER COLUMN estado_planta SET NOT NULL;
+
+-- La regla «lote plantado con fecha de siembra» se creó NOT VALID para no
+-- bloquear lotes viejos; se valida solo si ya no queda ninguno que la incumpla.
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public.lotes WHERE etapa = 'PLANTADO' AND fecha_siembra IS NULL) THEN
+    ALTER TABLE public.lotes VALIDATE CONSTRAINT chk_lotes_plantado_con_fecha;
+  ELSE
+    RAISE NOTICE 'chk_lotes_plantado_con_fecha sigue sin validar: hay lotes plantados sin fecha de siembra';
+  END IF;
+END $$;
+
+-- Índices de las llaves foráneas que no tenían (consultas y borrados en cascada).
+CREATE INDEX IF NOT EXISTS idx_cursos_docente                 ON public.cursos (docente_id);
+CREATE INDEX IF NOT EXISTS idx_planif_creado_por              ON public.planificaciones (creado_por);
+CREATE INDEX IF NOT EXISTS idx_planif_curso                   ON public.planificaciones (curso_id);
+CREATE INDEX IF NOT EXISTS idx_planif_recomendacion           ON public.planificaciones (recomendacion_id);
+CREATE INDEX IF NOT EXISTS idx_planif_tipo_tarea              ON public.planificaciones (tipo_tarea_id);
+CREATE INDEX IF NOT EXISTS idx_planif_insumos_insumo          ON public.planificacion_insumos (insumo_id);
+CREATE INDEX IF NOT EXISTS idx_recomendaciones_tipo_tarea     ON public.recomendaciones (tipo_tarea_id);
+CREATE INDEX IF NOT EXISTS idx_rec_descartadas_recomendacion  ON public.recomendaciones_descartadas (recomendacion_id);
+CREATE INDEX IF NOT EXISTS idx_rec_descartadas_descartado_por ON public.recomendaciones_descartadas (descartado_por);
+CREATE INDEX IF NOT EXISTS idx_tareas_asignado_por            ON public.tareas (asignado_por);
+CREATE INDEX IF NOT EXISTS idx_tarea_insumos_registrado_por   ON public.tarea_insumos (registrado_por);
+CREATE INDEX IF NOT EXISTS idx_movimientos_insumo_tarea       ON public.movimientos_insumo (tarea_insumo_id);
+CREATE INDEX IF NOT EXISTS idx_movimientos_insumo_usuario     ON public.movimientos_insumo (usuario_id);
+-- Control de acceso (también de este módulo): solo índices, sin cambiar columnas.
+CREATE INDEX IF NOT EXISTS idx_rol_permisos_permiso           ON public.rol_permisos (permiso_id);
+CREATE INDEX IF NOT EXISTS idx_carrera_permisos_permiso       ON public.carrera_permisos (permiso_id);
+CREATE INDEX IF NOT EXISTS idx_usuario_permisos_permiso       ON public.usuario_permisos (permiso_id);
+CREATE INDEX IF NOT EXISTS idx_usuarios_creado_por            ON public.usuarios (creado_por);
 
 COMMIT;
