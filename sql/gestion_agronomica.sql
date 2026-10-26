@@ -1,9 +1,10 @@
 -- =============================================================================
--- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 5
+-- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 6
 -- Solo toca tablas del módulo (lotes, plantas, tipos_tarea, tareas) y las del
 -- control de acceso que administra este proyecto (permisos, rol_permisos).
 -- No modifica tablas de otros módulos (registros, token_session, sensores…).
--- Solo AGREGA columnas, tablas, vistas, restricciones y datos. No borra nada del grupo.
+-- Solo AGREGA columnas, tablas, vistas, restricciones, datos y un trigger en tareas.
+-- No borra nada del grupo.
 -- Las fechas de alta y cambio se registran en la tabla auditoria, no en columnas
 -- creado_at (la versión 3 quita las que agregaba la versión 2).
 -- Todo va en una transacción: si algo falla, no se aplica nada.
@@ -273,7 +274,29 @@ ALTER TABLE public.tareas DROP COLUMN IF EXISTS creado_at;
 -- saber si se terminó a tiempo. La llena la API; NULL en las terminadas antes.
 ALTER TABLE public.tareas ADD COLUMN IF NOT EXISTS fecha_finalizacion timestamptz;
 COMMENT ON COLUMN public.tareas.fecha_finalizacion IS
-  'Momento en que la tarea pasó a FINALIZADA (lo registra la API; NULL en tareas terminadas antes de la versión 5).';
+  'Momento en que la tarea pasó a FINALIZADA (lo registra el trigger trg_tareas_fecha_finalizacion; NULL en tareas terminadas antes de la versión 5).';
+
+-- La registra la base (versión 6), para que se guarde aunque la tarea se marque
+-- sin pasar por la API (por ejemplo, la app móvil escribiendo directo).
+--   · Pasa a FINALIZADA → ahora, salvo que quien escribe mande la fecha real.
+--   · Deja de estar FINALIZADA → se borra.
+--   · Otro cambio en una tarea ya terminada → se conserva.
+CREATE OR REPLACE FUNCTION public.tareas_fecha_finalizacion() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.estado = 'FINALIZADA' THEN
+    IF TG_OP = 'INSERT' OR OLD.estado IS DISTINCT FROM 'FINALIZADA' THEN
+      NEW.fecha_finalizacion := coalesce(NEW.fecha_finalizacion, now());
+    END IF;
+  ELSE
+    NEW.fecha_finalizacion := NULL;
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS trg_tareas_fecha_finalizacion ON public.tareas;
+CREATE TRIGGER trg_tareas_fecha_finalizacion
+  BEFORE INSERT OR UPDATE OF estado, fecha_finalizacion ON public.tareas
+  FOR EACH ROW EXECUTE FUNCTION public.tareas_fecha_finalizacion();
 COMMENT ON COLUMN public.tareas.usuario_id       IS 'Estudiante responsable de ejecutar la actividad.';
 COMMENT ON COLUMN public.tareas.asignado_por     IS 'Docente o administrador que asignó la actividad.';
 COMMENT ON COLUMN public.tareas.planificacion_id IS 'Evento del calendario del que sale esta asignación (NULL en tareas antiguas).';

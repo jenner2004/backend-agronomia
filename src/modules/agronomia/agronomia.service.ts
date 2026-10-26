@@ -177,13 +177,8 @@ export class AgronomiaService {
         throw new BadRequestException('Una tarea no puede volver a un estado anterior');
       }
       if (estado !== tarea.estado) {
-        // Al terminarla se guarda cuándo, para saber si fue a tiempo (reportes y panel).
-        await m.query(
-          `UPDATE tareas SET estado = $2::tareas_estado_enum,
-                  fecha_finalizacion = CASE WHEN $2::text = 'FINALIZADA' THEN now() ELSE fecha_finalizacion END
-            WHERE id = $1`,
-          [id, estado],
-        );
+        // fecha_finalizacion la registra el trigger trg_tareas_fecha_finalizacion.
+        await m.query(`UPDATE tareas SET estado = $2 WHERE id = $1`, [id, estado]);
         await auditar(m, actor, {
           tabla: 'tareas', accion: 'UPDATE', registroId: id,
           descripcion: `Estado de la tarea: ${tarea.estado} → ${estado}`,
