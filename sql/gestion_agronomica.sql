@@ -1,10 +1,10 @@
 -- =============================================================================
--- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 7
+-- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 8
 -- Solo toca tablas del módulo (lotes, plantas, tipos_tarea, tareas) y las del
 -- control de acceso que administra este proyecto (permisos, rol_permisos; y solo
 -- índices en carrera_permisos, usuario_permisos y usuarios).
 -- No modifica tablas de otros módulos (registros, token_session, sensores…).
--- Solo AGREGA columnas, tablas, vistas, restricciones, datos y un trigger en tareas.
+-- Solo AGREGA columnas, tablas, vistas, restricciones, datos y triggers (tareas, lotes).
 -- No borra nada del grupo.
 -- Las fechas de alta y cambio se registran en la tabla auditoria, no en columnas
 -- creado_at (la versión 3 quita las que agregaba la versión 2).
@@ -492,5 +492,89 @@ CREATE INDEX IF NOT EXISTS idx_rol_permisos_permiso           ON public.rol_perm
 CREATE INDEX IF NOT EXISTS idx_carrera_permisos_permiso       ON public.carrera_permisos (permiso_id);
 CREATE INDEX IF NOT EXISTS idx_usuario_permisos_permiso       ON public.usuario_permisos (permiso_id);
 CREATE INDEX IF NOT EXISTS idx_usuarios_creado_por            ON public.usuarios (creado_por);
+
+-- -----------------------------------------------------------------------------
+-- 12. Terrenos (versión 8): un terreno es una cuadrícula de árboles
+--     (columnas × filas, con su marco de plantación) que se reparte en lotes
+--     rectangulares; cada celda de un lote plantado es una planta con su posición.
+--     Referencia: guanábana a 5×5 m o 6×6 m (≈ 400 o 278 árboles por hectárea).
+-- -----------------------------------------------------------------------------
+DO $$ BEGIN
+  CREATE TYPE public.terrenos_estado_enum AS ENUM ('ACTIVO', 'RETIRADO');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+CREATE TABLE IF NOT EXISTS public.terrenos (
+  id                  serial PRIMARY KEY,
+  codigo              varchar(20)  NOT NULL UNIQUE,                 -- p. ej. «T001»
+  nombre              varchar(100) NOT NULL,
+  ubicacion           varchar(150),
+  columnas            smallint NOT NULL CHECK (columnas BETWEEN 1 AND 200),   -- árboles por fila
+  filas               smallint NOT NULL CHECK (filas BETWEEN 1 AND 200),
+  distancia_plantas_m numeric(4,2) NOT NULL DEFAULT 5 CHECK (distancia_plantas_m > 0),  -- dentro de la fila
+  distancia_filas_m   numeric(4,2) NOT NULL DEFAULT 5 CHECK (distancia_filas_m > 0),    -- entre filas
+  estado              public.terrenos_estado_enum NOT NULL DEFAULT 'ACTIVO',
+  fecha_retiro        date,
+  motivo_retiro       text,
+  observacion         text,
+  CONSTRAINT chk_terrenos_retiro CHECK (estado <> 'RETIRADO' OR fecha_retiro IS NOT NULL)
+);
+COMMENT ON TABLE public.terrenos IS
+  'Terreno de cultivo: cuadrícula de columnas × filas de árboles; largo, ancho y área se calculan con el marco de plantación.';
+
+-- Posición del lote dentro de la cuadrícula del terreno (NULL en los lotes anteriores a la versión 8)
+ALTER TABLE public.lotes
+  ADD COLUMN IF NOT EXISTS terreno_id  integer REFERENCES public.terrenos(id),
+  ADD COLUMN IF NOT EXISTS fila_inicio smallint,
+  ADD COLUMN IF NOT EXISTS fila_fin    smallint,
+  ADD COLUMN IF NOT EXISTS col_inicio  smallint,
+  ADD COLUMN IF NOT EXISTS col_fin     smallint;
+ALTER TABLE public.lotes DROP CONSTRAINT IF EXISTS chk_lotes_rectangulo;
+ALTER TABLE public.lotes ADD CONSTRAINT chk_lotes_rectangulo CHECK (
+  (fila_inicio IS NULL AND fila_fin IS NULL AND col_inicio IS NULL AND col_fin IS NULL)
+  OR (terreno_id IS NOT NULL AND fila_inicio >= 1 AND fila_fin >= fila_inicio
+      AND col_inicio >= 1 AND col_fin >= col_inicio));
+CREATE INDEX IF NOT EXISTS idx_lotes_terreno ON public.lotes (terreno_id);
+
+-- Posición de cada planta en la cuadrícula del terreno
+ALTER TABLE public.plantas
+  ADD COLUMN IF NOT EXISTS fila    smallint,
+  ADD COLUMN IF NOT EXISTS columna smallint;
+ALTER TABLE public.plantas DROP CONSTRAINT IF EXISTS chk_plantas_posicion;
+ALTER TABLE public.plantas ADD CONSTRAINT chk_plantas_posicion CHECK (
+  (fila IS NULL AND columna IS NULL) OR (fila >= 1 AND columna >= 1));
+CREATE UNIQUE INDEX IF NOT EXISTS uq_plantas_posicion
+  ON public.plantas (lote_id, fila, columna) WHERE fila IS NOT NULL;
+
+-- La base garantiza (aunque el lote lo cree otro módulo) que un lote activo cabe
+-- en su terreno y no se monta sobre otro lote activo del mismo terreno.
+CREATE OR REPLACE FUNCTION public.lotes_validar_rectangulo() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE t record;
+BEGIN
+  IF NEW.terreno_id IS NULL OR NEW.fila_inicio IS NULL OR NEW.estado <> 'ACTIVO' THEN
+    RETURN NEW;
+  END IF;
+  SELECT columnas, filas, estado INTO t FROM public.terrenos WHERE id = NEW.terreno_id;
+  IF t.estado <> 'ACTIVO' THEN
+    RAISE EXCEPTION USING ERRCODE = 'check_violation', CONSTRAINT = 'chk_lotes_terreno_activo',
+      MESSAGE = 'El terreno está retirado';
+  END IF;
+  IF NEW.fila_fin > t.filas OR NEW.col_fin > t.columnas THEN
+    RAISE EXCEPTION USING ERRCODE = 'check_violation', CONSTRAINT = 'chk_lotes_dentro_terreno',
+      MESSAGE = 'El lote se sale del terreno';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.lotes o
+              WHERE o.terreno_id = NEW.terreno_id AND o.id <> NEW.id AND o.estado = 'ACTIVO'
+                AND o.fila_inicio <= NEW.fila_fin AND NEW.fila_inicio <= o.fila_fin
+                AND o.col_inicio <= NEW.col_fin AND NEW.col_inicio <= o.col_fin) THEN
+    RAISE EXCEPTION USING ERRCODE = 'check_violation', CONSTRAINT = 'chk_lotes_sin_solape',
+      MESSAGE = 'El lote se monta sobre otro lote del terreno';
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS trg_lotes_validar_rectangulo ON public.lotes;
+CREATE TRIGGER trg_lotes_validar_rectangulo
+  BEFORE INSERT OR UPDATE OF terreno_id, fila_inicio, fila_fin, col_inicio, col_fin, estado ON public.lotes
+  FOR EACH ROW EXECUTE FUNCTION public.lotes_validar_rectangulo();
 
 COMMIT;

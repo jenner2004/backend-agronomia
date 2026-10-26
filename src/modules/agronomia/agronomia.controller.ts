@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   DefaultValuePipe,
   Get,
   Param,
@@ -21,12 +22,14 @@ import {
   ActualizarInsumoDto,
   ActualizarLoteDto,
   ActualizarPlanificacionDto,
+  ActualizarPlantaDto,
   AsignarEstudiantesDto,
   ConsumoInsumoDto,
   CrearCursoDto,
   CrearInsumoDto,
   CrearLoteDto,
   CrearPlanificacionDto,
+  CrearTerrenoDto,
   DescartarSugerenciaDto,
   EstadoTareaDto,
   EstudiantesCursoDto,
@@ -34,6 +37,8 @@ import {
   MovimientoInsumoDto,
   RangoFechasDto,
   RecomendacionDto,
+  RepartirTerrenoDto,
+  RetirarDto,
 } from './dto/agronomia.dto';
 import { AgronomiaService } from './agronomia.service';
 import { LotesService } from './lotes.service';
@@ -42,6 +47,7 @@ import { InsumosService } from './insumos.service';
 import { CursosService } from './cursos.service';
 import { RecomendacionesService } from './recomendaciones.service';
 import { ReportesService } from './reportes.service';
+import { TerrenosService } from './terrenos.service';
 
 const enteroOpcional = new ParseIntPipe({ optional: true });
 
@@ -121,6 +127,61 @@ export class LotesController {
   @Put(':id')
   actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarLoteDto) {
     return this.servicio.actualizar(req.user, id, dto);
+  }
+}
+
+@UseGuards(SesionGuard, PermisosGuard)
+@RequierePermisos('AGRO_LOTES')
+@Controller('agronomia/terrenos')
+export class TerrenosController {
+  constructor(private readonly servicio: TerrenosService) {}
+
+  /** ?retirados=true incluye los terrenos retirados. */
+  @Get()
+  listar(@Query('retirados', new DefaultValuePipe(false), ParseBoolPipe) retirados: boolean) {
+    return this.servicio.listar(retirados);
+  }
+
+  @Get(':id')
+  obtener(@Param('id', ParseIntPipe) id: number) {
+    return this.servicio.obtener(id);
+  }
+
+  @Post()
+  crear(@Req() req: RequestConUsuario, @Body() dto: CrearTerrenoDto) {
+    return this.servicio.crear(req.user, dto);
+  }
+
+  @Put(':id')
+  actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: CrearTerrenoDto) {
+    return this.servicio.actualizar(req.user, id, dto);
+  }
+
+  @Post(':id/repartir')
+  repartir(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: RepartirTerrenoDto) {
+    return this.servicio.repartir(req.user, id, dto);
+  }
+
+  @Patch(':id/retirar')
+  retirar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: RetirarDto) {
+    return this.servicio.retirar(req.user, id, dto.motivo);
+  }
+
+  @Delete(':id')
+  eliminar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number) {
+    return this.servicio.eliminar(req.user, id);
+  }
+}
+
+@UseGuards(SesionGuard, PermisosGuard)
+@RequierePermisos('AGRO_LOTES')
+@Controller('agronomia/plantas')
+export class PlantasController {
+  constructor(private readonly servicio: LotesService) {}
+
+  @Patch(':id')
+  actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarPlantaDto) {
+    return this.servicio.actualizarPlanta(req.user, id, dto);
   }
 }
 

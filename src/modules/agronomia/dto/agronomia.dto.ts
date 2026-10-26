@@ -130,12 +130,151 @@ export class CrearLoteDto {
   @IsString()
   @MaxLength(60)
   variedad?: string;
+
+  /** Terreno y rectángulo de su cuadrícula que ocupa el lote (filas y columnas desde 1). */
+  @Transform(vacioANulo)
+  @IsOptional()
+  @IsInt()
+  terreno_id?: number;
+
+  @Transform(vacioANulo)
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  fila_inicio?: number;
+
+  @Transform(vacioANulo)
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  fila_fin?: number;
+
+  @Transform(vacioANulo)
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  col_inicio?: number;
+
+  @Transform(vacioANulo)
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  col_fin?: number;
 }
 
 export class ActualizarLoteDto extends CrearLoteDto {
   @IsOptional()
   @IsIn(['ACTIVO', 'INACTIVO'], { message: 'Estado inválido' })
   estado?: 'ACTIVO' | 'INACTIVO';
+}
+
+// ---------------------------------------------------------- terrenos
+
+export const ESTADOS_PLANTA = ['ACTIVA', 'EN_PRODUCCION', 'ENFERMA', 'INACTIVA'] as const;
+
+export class CrearTerrenoDto {
+  @Transform(limpiar)
+  @IsString()
+  @Length(1, 20, { message: 'El código debe tener entre 1 y 20 caracteres' })
+  codigo: string;
+
+  @Transform(limpiar)
+  @IsString()
+  @Length(2, 100, { message: 'El nombre debe tener entre 2 y 100 caracteres' })
+  nombre: string;
+
+  @Transform(limpiar)
+  @IsOptional()
+  @IsString()
+  @MaxLength(150)
+  ubicacion?: string;
+
+  /** Árboles por fila. */
+  @IsInt({ message: 'Las columnas deben ser un número entero' })
+  @Min(1)
+  @Max(200)
+  columnas: number;
+
+  @IsInt({ message: 'Las filas deben ser un número entero' })
+  @Min(1)
+  @Max(200)
+  filas: number;
+
+  /** Marco de plantación en metros (por defecto 5 × 5). */
+  @Transform(vacioANulo)
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Distancia inválida' })
+  @Min(0.5)
+  @Max(20)
+  distancia_plantas_m?: number;
+
+  @Transform(vacioANulo)
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Distancia inválida' })
+  @Min(0.5)
+  @Max(20)
+  distancia_filas_m?: number;
+
+  @Transform(limpiar)
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  observacion?: string;
+}
+
+/** Reparte un terreno vacío en N lotes rectangulares parecidos. */
+export class RepartirTerrenoDto {
+  @IsInt({ message: 'Indique en cuántos lotes repartir' })
+  @Min(1)
+  @Max(50)
+  lotes: number;
+
+  @IsIn(ETAPAS_LOTE, { message: 'Etapa inválida' })
+  etapa: (typeof ETAPAS_LOTE)[number];
+
+  @Transform(limpiar)
+  @IsOptional()
+  @IsISO8601(FECHA, MSJ_FECHA)
+  fecha_siembra?: string;
+
+  @Transform(vacioANulo)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(80)
+  edad_anios?: number;
+
+  @Transform(vacioANulo)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(11)
+  edad_meses?: number;
+
+  @Transform(limpiar)
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  variedad?: string;
+}
+
+export class RetirarDto {
+  @Transform(limpiar)
+  @IsString()
+  @Length(3, 500, { message: 'Indique el motivo (entre 3 y 500 caracteres)' })
+  motivo: string;
+}
+
+/** Estado de un árbol o resiembra (nueva fecha de siembra). */
+export class ActualizarPlantaDto {
+  @IsOptional()
+  @IsIn(ESTADOS_PLANTA, { message: 'Estado de planta inválido' })
+  estado_planta?: (typeof ESTADOS_PLANTA)[number];
+
+  @Transform(limpiar)
+  @IsOptional()
+  @IsISO8601(FECHA, MSJ_FECHA)
+  fecha_siembra?: string;
 }
 
 // ---------------------------------------------------------- planificaciones
