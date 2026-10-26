@@ -32,6 +32,23 @@ export function sumarDias(fecha: string, dias: number) {
 
 export const hoy = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Guayaquil' });
 
+/**
+ * Campos que devuelve el estudiante para un tipo de tarea, con su etiqueta
+ * (expresión SQL; `tipo` = columna con el id del tipo de tarea).
+ */
+export const camposDelTipo = (tipo: string) => `coalesce((
+  SELECT json_agg(json_build_object('campo', c.campo, 'etiqueta', c.etiqueta, 'unidad', c.unidad,
+                                    'obligatorio', c.obligatorio) ORDER BY c.orden, c.campo)
+    FROM tipos_tarea_campos c WHERE c.tipo_tarea_id = ${tipo}), '[]')`;
+
+/** Plantas concretas de una actividad (expresión SQL; vacío = todo el lote). */
+export const plantasDeActividad = (planificacion: string) => `coalesce((
+  SELECT json_agg(json_build_object('id', pl.id, 'codigo_planta', pl.codigo_planta, 'fila', pl.fila,
+                                    'columna', pl.columna, 'estado_planta', pl.estado_planta)
+                  ORDER BY pl.fila, pl.columna, pl.codigo_planta)
+    FROM planificacion_plantas pp JOIN plantas pl ON pl.id = pp.planta_id
+   WHERE pp.planificacion_id = ${planificacion}), '[]')`;
+
 /** Día (hora de Ecuador) en que se terminó la tarea con ese alias (expresión SQL). */
 export const diaFinalizacion = (t = 't') => `(${t}.fecha_finalizacion AT TIME ZONE 'America/Guayaquil')::date`;
 /** La tarea se terminó a más tardar en su fecha límite (expresión SQL; falsa si no se sabe cuándo). */

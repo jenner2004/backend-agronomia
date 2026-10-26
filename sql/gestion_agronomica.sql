@@ -1,5 +1,5 @@
 -- =============================================================================
--- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 8
+-- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 9
 -- Solo toca tablas del módulo (lotes, plantas, tipos_tarea, tareas) y las del
 -- control de acceso que administra este proyecto (permisos, rol_permisos; y solo
 -- índices en carrera_permisos, usuario_permisos y usuarios).
@@ -576,5 +576,89 @@ DROP TRIGGER IF EXISTS trg_lotes_validar_rectangulo ON public.lotes;
 CREATE TRIGGER trg_lotes_validar_rectangulo
   BEFORE INSERT OR UPDATE OF terreno_id, fila_inicio, fila_fin, col_inicio, col_fin, estado ON public.lotes
   FOR EACH ROW EXECUTE FUNCTION public.lotes_validar_rectangulo();
+
+-- -----------------------------------------------------------------------------
+-- 13. Tarea completa (versión 9): qué app registra cada tipo de tarea, qué datos
+--     devuelve el estudiante (etiqueta de cada columna genérica de «registros»)
+--     y sobre qué plantas concretas es una actividad.
+-- -----------------------------------------------------------------------------
+DO $$ BEGIN
+  CREATE TYPE public.app_registro_enum AS ENUM ('PRODUCCION', 'SANIDAD');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+ALTER TABLE public.tipos_tarea
+  ADD COLUMN IF NOT EXISTS app_registro public.app_registro_enum NOT NULL DEFAULT 'PRODUCCION';
+COMMENT ON COLUMN public.tipos_tarea.app_registro IS
+  'App donde el estudiante registra la tarea: PRODUCCION (Jordan) o SANIDAD (Abad, inspecciones).';
+
+-- Las inspecciones las registra la app de Sanidad (sustituye a los tipos que Sanidad creaba por su cuenta)
+INSERT INTO public.tipos_tarea (nombre_tarea, descripcion, estado, consume_insumos, color, app_registro)
+VALUES ('Inspeccion Fitosanitaria', 'Revision de plantas para detectar plagas y enfermedades (se registra en la app de Sanidad)',
+        'ACTIVO', false, '#B71C1C', 'SANIDAD')
+ON CONFLICT (nombre_tarea) DO NOTHING;
+
+-- Etiqueta de cada columna genérica de «registros» según el tipo de tarea.
+-- Las iniciales son EJEMPLOS a confirmar con Producción (Jordan); lo que gasta de
+-- insumos ya va en tarea_insumos y no se repite aquí.
+CREATE TABLE IF NOT EXISTS public.tipos_tarea_campos (
+  id            serial PRIMARY KEY,
+  tipo_tarea_id integer NOT NULL REFERENCES public.tipos_tarea(id) ON DELETE CASCADE,
+  campo         varchar(20) NOT NULL CHECK (campo IN ('entero_1', 'entero_2', 'entero_3', 'decimal_1', 'decimal_2',
+                                                     'texto_1', 'texto_2', 'fecha_1', 'fecha_2')),
+  etiqueta      varchar(80) NOT NULL,
+  unidad        varchar(20),
+  obligatorio   boolean NOT NULL DEFAULT false,
+  orden         smallint NOT NULL DEFAULT 0,
+  CONSTRAINT uq_tipos_tarea_campo UNIQUE (tipo_tarea_id, campo)
+);
+COMMENT ON TABLE public.tipos_tarea_campos IS
+  'Qué significa cada columna genérica de registros (entero_1, decimal_1, texto_1…) para cada tipo de tarea.';
+
+INSERT INTO public.tipos_tarea_campos (tipo_tarea_id, campo, etiqueta, unidad, obligatorio, orden)
+SELECT t.id, c.campo, c.etiqueta, c.unidad, c.obligatorio, c.orden
+  FROM (VALUES
+    ('Preparacion del Suelo', 'texto_1',   'Tipo de suelo',              NULL,  false, 1),
+    ('Preparacion del Suelo', 'decimal_1', 'Área trabajada',             'ha',  false, 2),
+    ('Preparacion del Suelo', 'entero_1',  'Hoyos o surcos preparados',  'u',   false, 3),
+    ('Siembra',               'entero_1',  'Plantas sembradas',          'u',   true,  1),
+    ('Siembra',               'texto_1',   'Material sembrado',          NULL,  false, 2),
+    ('Riego',                 'decimal_1', 'Agua aplicada',              'L',   true,  1),
+    ('Riego',                 'texto_1',   'Método de riego',            NULL,  false, 2),
+    ('Riego',                 'entero_1',  'Duración',                   'min', false, 3),
+    ('Fertilizacion',         'texto_1',   'Producto aplicado',          NULL,  true,  1),
+    ('Fertilizacion',         'decimal_1', 'Cantidad aplicada',          'kg',  false, 2),
+    ('Cosecha',               'entero_1',  'Frutos cosechados',          'u',   true,  1),
+    ('Cosecha',               'decimal_1', 'Peso cosechado',             'kg',  true,  2),
+    ('Cosecha',               'entero_2',  'Frutos descartados',         'u',   false, 3),
+    ('Cosecha',               'texto_1',   'Estado de madurez',          NULL,  false, 4),
+    ('Poda',                  'entero_1',  'Plantas podadas',            'u',   true,  1),
+    ('Poda',                  'texto_1',   'Tipo de poda',               NULL,  false, 2),
+    ('Control Fitosanitario', 'entero_1',  'Plantas tratadas',           'u',   true,  1),
+    ('Control Fitosanitario', 'texto_1',   'Plaga o enfermedad tratada', NULL,  true,  2),
+    ('Control Fitosanitario', 'texto_2',   'Método de aplicación',       NULL,  false, 3),
+    ('Control de Malezas',    'decimal_1', 'Área desmalezada',           'm²',  false, 1),
+    ('Control de Malezas',    'texto_1',   'Método',                     NULL,  false, 2),
+    ('Polinizacion',          'entero_1',  'Flores polinizadas',         'u',   true,  1),
+    ('Polinizacion',          'texto_1',   'Método',                     NULL,  false, 2),
+    ('Embolsado de Frutos',   'entero_1',  'Frutos embolsados',          'u',   true,  1),
+    ('Floracion',             'entero_1',  'Plantas en floración',       'u',   true,  1),
+    ('Floracion',             'entero_2',  'Flores por planta',          'u',   false, 2),
+    ('Fructificacion',        'entero_1',  'Plantas con frutos',         'u',   true,  1),
+    ('Fructificacion',        'entero_2',  'Frutos cuajados',            'u',   false, 2)
+  ) AS c(tipo, campo, etiqueta, unidad, obligatorio, orden)
+  JOIN public.tipos_tarea t ON t.nombre_tarea = c.tipo
+ON CONFLICT (tipo_tarea_id, campo) DO NOTHING;
+
+-- Plantas concretas de una actividad (sin filas = todo el lote)
+CREATE TABLE IF NOT EXISTS public.planificacion_plantas (
+  planificacion_id integer NOT NULL REFERENCES public.planificaciones(id) ON DELETE CASCADE,
+  planta_id        integer NOT NULL REFERENCES public.plantas(id),
+  PRIMARY KEY (planificacion_id, planta_id)
+);
+CREATE INDEX IF NOT EXISTS idx_planif_plantas_planta ON public.planificacion_plantas (planta_id);
+
+-- Las actividades de antes que apuntaban a una planta pasan a la tabla nueva.
+INSERT INTO public.planificacion_plantas (planificacion_id, planta_id)
+SELECT id, planta_id FROM public.planificaciones WHERE planta_id IS NOT NULL
+ON CONFLICT DO NOTHING;
 
 COMMIT;

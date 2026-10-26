@@ -79,6 +79,13 @@ export class AgronomiaController {
     return this.servicio.estudiantes(busqueda, carreraId, cursoId);
   }
 
+  // Cualquier usuario con sesión: las apps de Producción y Sanidad arman con esto
+  // el formulario de registro (app que registra cada tipo y campos con su etiqueta).
+  @Get('tipos-tarea')
+  tiposTarea() {
+    return this.servicio.tiposTarea();
+  }
+
   // Cualquier usuario con sesión: cada uno ve y actualiza sus propias tareas.
   @Get('mis-tareas')
   misTareas(@Req() req: RequestConUsuario) {

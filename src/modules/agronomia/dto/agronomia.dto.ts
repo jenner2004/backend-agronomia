@@ -315,6 +315,14 @@ export class CrearPlanificacionDto {
   @IsInt()
   planta_id?: number;
 
+  /** Plantas concretas del lote (vacío = todo el lote). */
+  @IsOptional()
+  @IsArray()
+  @ArrayUnique()
+  @ArrayMaxSize(500)
+  @IsInt({ each: true })
+  plantas?: number[];
+
   @IsISO8601(FECHA, MSJ_FECHA)
   fecha: string;
 
@@ -381,6 +389,14 @@ export class ActualizarPlanificacionDto {
   @IsString()
   @Length(2, 150, { message: 'El título debe tener entre 2 y 150 caracteres' })
   titulo?: string;
+
+  /** Plantas concretas del lote (vacío = todo el lote). */
+  @IsOptional()
+  @IsArray()
+  @ArrayUnique()
+  @ArrayMaxSize(500)
+  @IsInt({ each: true })
+  plantas?: number[];
 
   @IsOptional()
   @IsISO8601(FECHA, MSJ_FECHA)
