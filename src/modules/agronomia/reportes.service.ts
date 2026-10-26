@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { FiltroReporteDto } from './dto/agronomia.dto';
 import { diaFinalizacion, edadMesesSql, esAdmin, validarRango } from './comun';
+import { SanidadService } from './sanidad.service';
 
 /** Rango máximo de un reporte (un año y algo, para comparar semestres). */
 const MAX_DIAS = 400;
@@ -101,7 +102,10 @@ function agrupar<T extends { situacion: Situacion; n: number; validada?: boolean
  */
 @Injectable()
 export class ReportesService {
-  constructor(private readonly db: DataSource) {}
+  constructor(
+    private readonly db: DataSource,
+    private readonly sanidad: SanidadService,
+  ) {}
 
   /** Valida el rango y que un docente solo filtre por sus propios cursos. */
   private async validar(actor: UsuarioSesion, f: FiltroReporteDto) {
@@ -222,7 +226,7 @@ export class ReportesService {
   async lote(actor: UsuarioSesion, f: FiltroReporteDto) {
     if (!f.lote_id) throw new BadRequestException('Elija un lote para ver su hoja de vida');
     const params = await this.validar(actor, { ...f, curso_id: undefined });
-    const [[lote], actividades, sueltas, resumen] = await Promise.all([
+    const [[lote], actividades, sueltas, resumen, sanidad] = await Promise.all([
       this.db.query(
         `SELECT l.id, l.codigo_lote, l.nombre_lote, l.ubicacion, l.area_hectareas::float8 AS area_hectareas,
                 l.etapa, l.estado, l.cantidad_arboles, l.variedad, l.fecha_siembra::text AS fecha_siembra,
@@ -270,9 +274,11 @@ export class ReportesService {
         `SELECT ${SITUACION} AS situacion, count(*)::int AS n, ${VALIDADA} AS validada FROM tareas t WHERE ${FILTRO_TAREAS} GROUP BY 1, 3`,
         params,
       ),
+      // Afectaciones que registró Sanidad en el periodo (vacío mientras no exista su tabla).
+      this.sanidad.afectaciones({ lote_id: f.lote_id, desde: f.desde, hasta: f.hasta }),
     ]);
     if (!lote) throw new NotFoundException('Lote no encontrado');
-    return { lote, resumen: contar(resumen), actividades, tareas_sueltas: sueltas };
+    return { lote, resumen: contar(resumen), actividades, tareas_sueltas: sueltas, sanidad };
   }
 
   // -------------------------------------------------- 4. estudiantes

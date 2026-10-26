@@ -21,6 +21,7 @@ import { RecomendacionesService } from './recomendaciones.service';
 import { ReportesService } from './reportes.service';
 import { TerrenosService } from './terrenos.service';
 import { ResultadosService } from './resultados.service';
+import { SanidadService } from './sanidad.service';
 
 /**
  * Gestión agronómica (tesis de García): lotes, calendario de actividades,
@@ -51,6 +52,7 @@ import { ResultadosService } from './resultados.service';
     ReportesService,
     TerrenosService,
     ResultadosService,
+    SanidadService,
   ],
 })
 export class AgronomiaModule {}

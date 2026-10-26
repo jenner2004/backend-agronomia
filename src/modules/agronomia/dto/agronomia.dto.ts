@@ -286,6 +286,27 @@ export class FiltroResultadosDto {
   lote_id?: number;
 }
 
+/** Filtro de las afectaciones que registra Sanidad. */
+export class FiltroAfectacionesDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  lote_id?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  planificacion_id?: number;
+
+  @IsOptional()
+  @IsISO8601(FECHA, MSJ_FECHA)
+  desde?: string;
+
+  @IsOptional()
+  @IsISO8601(FECHA, MSJ_FECHA)
+  hasta?: string;
+}
+
 /** Validar o anular (con motivo) un registro; REGISTRADO lo devuelve a revisión. */
 export class ValidacionRegistroDto {
   @IsIn(ESTADOS_REGISTRO, { message: 'Estado de registro inválido' })

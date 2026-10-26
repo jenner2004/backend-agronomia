@@ -33,6 +33,7 @@ import {
   DescartarSugerenciaDto,
   EstadoTareaDto,
   EstudiantesCursoDto,
+  FiltroAfectacionesDto,
   FiltroReporteDto,
   FiltroResultadosDto,
   MovimientoInsumoDto,
@@ -51,6 +52,7 @@ import { RecomendacionesService } from './recomendaciones.service';
 import { ReportesService } from './reportes.service';
 import { TerrenosService } from './terrenos.service';
 import { ResultadosService } from './resultados.service';
+import { SanidadService } from './sanidad.service';
 
 const enteroOpcional = new ParseIntPipe({ optional: true });
 
@@ -260,7 +262,10 @@ export class PlanificacionesController {
 @RequierePermisos('AGRO_ACTIVIDADES')
 @Controller('agronomia')
 export class ResultadosController {
-  constructor(private readonly servicio: ResultadosService) {}
+  constructor(
+    private readonly servicio: ResultadosService,
+    private readonly sanidad: SanidadService,
+  ) {}
 
   @Get('resultados')
   listar(@Query() filtro: FiltroResultadosDto) {
@@ -270,6 +275,13 @@ export class ResultadosController {
   @Get('resultados/por-revisar')
   porRevisar() {
     return this.servicio.porRevisar();
+  }
+
+  /** Afectaciones que registró Sanidad (solo lectura; vacío si su tabla aún no existe). */
+  @RequierePermisos('AGRO_ACTIVIDADES', 'AGRO_LOTES')
+  @Get('afectaciones')
+  afectaciones(@Query() filtro: FiltroAfectacionesDto) {
+    return this.sanidad.afectaciones(filtro);
   }
 
   @Patch('registros/:id/validacion')
