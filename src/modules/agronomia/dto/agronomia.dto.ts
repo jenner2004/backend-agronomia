@@ -699,6 +699,29 @@ export class RecomendacionDto {
 export class EstadoTareaDto {
   @IsIn(ESTADOS_TAREA, { message: 'Estado inválido' })
   estado: (typeof ESTADOS_TAREA)[number];
+
+  /** Cuándo se terminó de verdad (apps que sincronizan sin conexión); fecha y hora ISO 8601. */
+  @IsOptional()
+  @IsISO8601({ strict: true }, { message: 'fecha_finalizacion debe ser fecha y hora ISO 8601' })
+  fecha_finalizacion?: string;
+}
+
+export class DiaReinspeccionDto {
+  @IsIn(['LEVE', 'MODERADA', 'SEVERA'], { message: 'Severidad inválida' })
+  severidad: 'LEVE' | 'MODERADA' | 'SEVERA';
+
+  @IsInt()
+  @Min(1)
+  @Max(90, { message: 'Máximo 90 días' })
+  dias: number;
+}
+
+export class DiasReinspeccionDto {
+  @IsArray()
+  @ArrayMaxSize(3)
+  @ValidateNested({ each: true })
+  @Type(() => DiaReinspeccionDto)
+  dias: DiaReinspeccionDto[];
 }
 
 export class ConsumoInsumoDto {

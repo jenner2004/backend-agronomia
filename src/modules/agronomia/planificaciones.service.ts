@@ -15,6 +15,7 @@ import {
   InsumoPlanificadoDto,
 } from './dto/agronomia.dto';
 import { auditar, camposDelTipo, edadMesesSql, esAdmin, plantasDeActividad, sumarDias, validarRango } from './comun';
+import { SanidadService } from './sanidad.service';
 
 /** Máximo de eventos que crea una repetición. */
 const MAX_REPETICIONES = 60;
@@ -60,7 +61,10 @@ const SELECT_PLANIFICACION = `
  */
 @Injectable()
 export class PlanificacionesService {
-  constructor(private readonly db: DataSource) {}
+  constructor(
+    private readonly db: DataSource,
+    private readonly sanidad: SanidadService,
+  ) {}
 
   listar(desde: string, hasta: string, loteId?: number) {
     validarRango(desde, hasta);
@@ -406,10 +410,22 @@ export class PlanificacionesService {
   /**
    * Recomendaciones que aplican a cada lote en el rango (desde hoy), según su
    * etapa, la edad que tendrá la plantación ese mes y el mes del año. Se
-   * omiten las descartadas y las que ya se planificaron.
+   * omiten las descartadas y las que ya se planificaron. Van junto con las
+   * reinspecciones de las afectaciones que Sanidad aún no resuelve.
    */
-  sugerencias(desde: string, hasta: string, loteId?: number) {
+  async sugerencias(desde: string, hasta: string, loteId?: number) {
     validarRango(desde, hasta);
+    const [recomendadas, reinspecciones] = await Promise.all([
+      this.recomendadas(desde, hasta, loteId),
+      this.sanidad.reinspecciones(desde, hasta, loteId),
+    ]);
+    const orden = { ALTA: 0, MEDIA: 1, BAJA: 2 } as Record<string, number>;
+    return [...recomendadas, ...reinspecciones].sort(
+      (a, b) => a.fecha.localeCompare(b.fecha) || orden[a.prioridad] - orden[b.prioridad],
+    );
+  }
+
+  private recomendadas(desde: string, hasta: string, loteId?: number): Promise<{ fecha: string; prioridad: string }[]> {
     return this.db.query(
       `WITH meses AS (
          SELECT generate_series(date_trunc('month', $1::date), $2::date, interval '1 month')::date AS mes
@@ -425,7 +441,7 @@ export class PlanificacionesService {
                      ELSE extract(month FROM m.mes) >= r.mes_inicio OR extract(month FROM m.mes) <= r.mes_fin
                 END
        )
-       SELECT b.lote_id, b.nombre_lote AS lote, b.id AS recomendacion_id, b.titulo, b.descripcion,
+       SELECT 'RECOMENDACION' AS origen, b.lote_id, b.nombre_lote AS lote, b.id AS recomendacion_id, b.titulo, b.descripcion,
               b.tipo_tarea_id, tt.nombre_tarea AS tipo, tt.color, b.prioridad, b.frecuencia_dias,
               b.edad AS edad_meses, b.fuente, d::date::text AS fecha
          FROM base b

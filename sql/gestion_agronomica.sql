@@ -1,5 +1,5 @@
 -- =============================================================================
--- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 9
+-- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 10
 -- Solo toca tablas del módulo (lotes, plantas, tipos_tarea, tareas) y las del
 -- control de acceso que administra este proyecto (permisos, rol_permisos; y solo
 -- índices en carrera_permisos, usuario_permisos y usuarios).
@@ -659,6 +659,47 @@ CREATE INDEX IF NOT EXISTS idx_planif_plantas_planta ON public.planificacion_pla
 -- Las actividades de antes que apuntaban a una planta pasan a la tabla nueva.
 INSERT INTO public.planificacion_plantas (planificacion_id, planta_id)
 SELECT id, planta_id FROM public.planificaciones WHERE planta_id IS NOT NULL
+ON CONFLICT DO NOTHING;
+
+-- -----------------------------------------------------------------------------
+-- 14. Sanidad (versión 10), según lo acordado con Abad el 26/10:
+--     · Sanidad registra en SU tabla fito_afectaciones (bitácora de eventos
+--       DETECCION / TRATAMIENTO / SEGUIMIENTO); ya no escribe en tareas ni registros.
+--     · El ERP crea las inspecciones, las reinspecciones y los tratamientos como
+--       actividades del calendario; las registra la app de Sanidad.
+--     · El ERP sugiere la reinspección según los días que fija el docente.
+--     Contrato de las tablas de Sanidad: sql/contrato_sanidad_referencia.sql.
+-- -----------------------------------------------------------------------------
+-- Tratar una afectación concreta (lo registra Sanidad). El «Control Fitosanitario»
+-- preventivo y programado sigue en la app de Producción.
+INSERT INTO public.tipos_tarea (nombre_tarea, descripcion, estado, consume_insumos, color, app_registro)
+VALUES ('Tratamiento Fitosanitario',
+        'Tratamiento de una afectacion detectada por Sanidad (se registra en la app de Sanidad)',
+        'ACTIVO', true, '#E65100', 'SANIDAD')
+ON CONFLICT (nombre_tarea) DO NOTHING;
+
+-- Cada cuántos días se sugiere reinspeccionar una afectación abierta, según su
+-- severidad (cuenta desde el último evento que registró Sanidad).
+-- Los valores iniciales son EJEMPLOS: los ajusta el docente desde el ERP.
+CREATE TABLE IF NOT EXISTS public.reinspeccion_dias (
+  severidad varchar(10) PRIMARY KEY CHECK (severidad IN ('LEVE', 'MODERADA', 'SEVERA')),
+  dias      smallint NOT NULL CHECK (dias BETWEEN 1 AND 90)
+);
+COMMENT ON TABLE public.reinspeccion_dias IS
+  'Días tras el último evento de una afectación (Sanidad) para sugerir su reinspección en el calendario.';
+INSERT INTO public.reinspeccion_dias (severidad, dias)
+VALUES ('LEVE', 15), ('MODERADA', 7), ('SEVERA', 3)
+ON CONFLICT (severidad) DO NOTHING;
+
+-- Lectura de terrenos, lotes, plantas e insumos para quien no los gestiona
+-- (estudiantes, y las apps de Producción y Sanidad que trabajan con su sesión).
+INSERT INTO public.permisos (codigo, modulo, nombre, descripcion) VALUES
+  ('AGRO_CONSULTAR', 'Gestión agronómica', 'Consultar lotes, plantas e insumos',
+   'Ver terrenos, lotes, plantas e insumos sin poder cambiarlos (lo usan las apps de Producción y Sanidad).')
+ON CONFLICT (codigo) DO NOTHING;
+INSERT INTO public.rol_permisos (rol_id, permiso_id)
+SELECT r.id, p.id FROM public.roles r, public.permisos p
+ WHERE r.nombre_rol IN ('ESTUDIANTE', 'DOCENTE') AND p.codigo = 'AGRO_CONSULTAR'
 ON CONFLICT DO NOTHING;
 
 COMMIT;
