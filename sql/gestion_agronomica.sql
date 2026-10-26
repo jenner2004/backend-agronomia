@@ -1,9 +1,12 @@
 -- =============================================================================
--- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 2
+-- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 6
 -- Solo toca tablas del módulo (lotes, plantas, tipos_tarea, tareas) y las del
 -- control de acceso que administra este proyecto (permisos, rol_permisos).
 -- No modifica tablas de otros módulos (registros, token_session, sensores…).
--- Solo AGREGA columnas, tablas, vistas, restricciones y datos. No borra nada del grupo.
+-- Solo AGREGA columnas, tablas, vistas, restricciones, datos y un trigger en tareas.
+-- No borra nada del grupo.
+-- Las fechas de alta y cambio se registran en la tabla auditoria, no en columnas
+-- creado_at (la versión 3 quita las que agregaba la versión 2).
 -- Todo va en una transacción: si algo falla, no se aplica nada.
 -- Se puede ejecutar varias veces (es idempotente).
 --
@@ -92,9 +95,10 @@ CREATE TABLE IF NOT EXISTS public.cursos (
   paralelo   varchar(5),
   docente_id integer NOT NULL REFERENCES public.usuarios(id),
   activo     boolean NOT NULL DEFAULT true,
-  creado_at  timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT uq_cursos UNIQUE (carrera_id, periodo, semestre, paralelo, nombre)
 );
+-- Compatibilidad con la versión 2 de este script (la fecha de alta está en auditoria)
+ALTER TABLE public.cursos DROP COLUMN IF EXISTS creado_at;
 CREATE TABLE IF NOT EXISTS public.curso_estudiantes (
   curso_id      integer NOT NULL REFERENCES public.cursos(id) ON DELETE CASCADE,
   estudiante_id integer NOT NULL REFERENCES public.usuarios(id) ON DELETE CASCADE,
@@ -155,9 +159,10 @@ CREATE TABLE IF NOT EXISTS public.recomendaciones_descartadas (
   mes              date    NOT NULL CHECK (extract(day FROM mes) = 1),   -- primer día del mes
   descartado_por   integer REFERENCES public.usuarios(id) ON DELETE SET NULL,
   motivo           text,
-  fecha            timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (lote_id, recomendacion_id, mes)
 );
+-- Compatibilidad con la versión 2 de este script (la fecha está en auditoria)
+ALTER TABLE public.recomendaciones_descartadas DROP COLUMN IF EXISTS fecha;
 
 -- Reglas iniciales de EJEMPLO (El Carmen, Manabí: lluvias ≈ diciembre–mayo, seca ≈ junio–noviembre).
 -- IMPORTANTE: validar edades, meses y frecuencias con el tutor o un ingeniero agrónomo antes de la defensa.
@@ -237,9 +242,9 @@ CREATE TABLE IF NOT EXISTS public.planificaciones (
   serie_id         uuid,                                  -- eventos repetidos comparten serie
   recomendacion_id integer REFERENCES public.recomendaciones(id) ON DELETE SET NULL,
   estado           public.planificaciones_estado_enum NOT NULL DEFAULT 'ACTIVA',
+  prioridad        public.prioridad_enum NOT NULL DEFAULT 'MEDIA',   -- la elige el docente
   observacion      text,
   creado_por       integer REFERENCES public.usuarios(id) ON DELETE SET NULL,
-  creado_at        timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT chk_planif_fechas CHECK (fecha_fin IS NULL OR fecha_fin >= fecha),
   CONSTRAINT chk_planif_horas  CHECK (hora_fin IS NULL OR hora_inicio IS NULL OR hora_fin > hora_inicio),
   CONSTRAINT fk_planif_planta_del_lote FOREIGN KEY (planta_id, lote_id) REFERENCES public.plantas (id, lote_id)
@@ -247,14 +252,51 @@ CREATE TABLE IF NOT EXISTS public.planificaciones (
 CREATE INDEX IF NOT EXISTS idx_planif_fecha ON public.planificaciones (fecha);
 CREATE INDEX IF NOT EXISTS idx_planif_lote  ON public.planificaciones (lote_id);
 CREATE INDEX IF NOT EXISTS idx_planif_serie ON public.planificaciones (serie_id);
+-- Compatibilidad con la versión 2 de este script (la fecha de alta está en auditoria)
+ALTER TABLE public.planificaciones DROP COLUMN IF EXISTS creado_at;
+-- Prioridad que elige el docente (versión 4). No confundir con «vencida», que la
+-- calcula el sistema a partir de las fechas y el estado de las tareas.
+ALTER TABLE public.planificaciones
+  ADD COLUMN IF NOT EXISTS prioridad public.prioridad_enum NOT NULL DEFAULT 'MEDIA';
+COMMENT ON COLUMN public.planificaciones.prioridad IS
+  'Prioridad elegida por el docente (ALTA, MEDIA, BAJA). La urgencia o el atraso los calcula el sistema.';
 
 -- -----------------------------------------------------------------------------
 -- 6. tareas = asignación de una planificación a un estudiante
 -- -----------------------------------------------------------------------------
 ALTER TABLE public.tareas
   ADD COLUMN IF NOT EXISTS planificacion_id integer REFERENCES public.planificaciones(id),
-  ADD COLUMN IF NOT EXISTS asignado_por integer REFERENCES public.usuarios(id) ON DELETE SET NULL,
-  ADD COLUMN IF NOT EXISTS creado_at timestamptz NOT NULL DEFAULT now();
+  ADD COLUMN IF NOT EXISTS asignado_por integer REFERENCES public.usuarios(id) ON DELETE SET NULL;
+-- Compatibilidad con la versión 2 de este script, que agregaba tareas.creado_at
+-- (la tabla original no la tiene; la fecha de alta está en auditoria)
+ALTER TABLE public.tareas DROP COLUMN IF EXISTS creado_at;
+-- Cuándo se marcó como FINALIZADA (versión 5). Es un dato del negocio: permite
+-- saber si se terminó a tiempo. La llena la API; NULL en las terminadas antes.
+ALTER TABLE public.tareas ADD COLUMN IF NOT EXISTS fecha_finalizacion timestamptz;
+COMMENT ON COLUMN public.tareas.fecha_finalizacion IS
+  'Momento en que la tarea pasó a FINALIZADA (lo registra el trigger trg_tareas_fecha_finalizacion; NULL en tareas terminadas antes de la versión 5).';
+
+-- La registra la base (versión 6), para que se guarde aunque la tarea se marque
+-- sin pasar por la API (por ejemplo, la app móvil escribiendo directo).
+--   · Pasa a FINALIZADA → ahora, salvo que quien escribe mande la fecha real.
+--   · Deja de estar FINALIZADA → se borra.
+--   · Otro cambio en una tarea ya terminada → se conserva.
+CREATE OR REPLACE FUNCTION public.tareas_fecha_finalizacion() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.estado = 'FINALIZADA' THEN
+    IF TG_OP = 'INSERT' OR OLD.estado IS DISTINCT FROM 'FINALIZADA' THEN
+      NEW.fecha_finalizacion := coalesce(NEW.fecha_finalizacion, now());
+    END IF;
+  ELSE
+    NEW.fecha_finalizacion := NULL;
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS trg_tareas_fecha_finalizacion ON public.tareas;
+CREATE TRIGGER trg_tareas_fecha_finalizacion
+  BEFORE INSERT OR UPDATE OF estado, fecha_finalizacion ON public.tareas
+  FOR EACH ROW EXECUTE FUNCTION public.tareas_fecha_finalizacion();
 COMMENT ON COLUMN public.tareas.usuario_id       IS 'Estudiante responsable de ejecutar la actividad.';
 COMMENT ON COLUMN public.tareas.asignado_por     IS 'Docente o administrador que asignó la actividad.';
 COMMENT ON COLUMN public.tareas.planificacion_id IS 'Evento del calendario del que sale esta asignación (NULL en tareas antiguas).';
@@ -281,9 +323,10 @@ CREATE TABLE IF NOT EXISTS public.insumos (
   unidad       varchar(20)  NOT NULL,                     -- kg, L, unidad, saco…
   stock_actual numeric(12,2) NOT NULL DEFAULT 0 CHECK (stock_actual >= 0),
   stock_minimo numeric(12,2) NOT NULL DEFAULT 0 CHECK (stock_minimo >= 0),
-  estado       public.insumos_estado_enum NOT NULL DEFAULT 'ACTIVO',
-  creado_at    timestamptz NOT NULL DEFAULT now()
+  estado       public.insumos_estado_enum NOT NULL DEFAULT 'ACTIVO'
 );
+-- Compatibilidad con la versión 2 de este script (la fecha de alta está en auditoria)
+ALTER TABLE public.insumos DROP COLUMN IF EXISTS creado_at;
 
 CREATE TABLE IF NOT EXISTS public.planificacion_insumos (
   planificacion_id     integer NOT NULL REFERENCES public.planificaciones(id) ON DELETE CASCADE,

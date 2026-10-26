@@ -14,17 +14,23 @@ import {
   DescartarSugerenciaDto,
   InsumoPlanificadoDto,
 } from './dto/agronomia.dto';
-import { edadMesesSql, esAdmin, sumarDias, validarRango } from './comun';
+import { auditar, edadMesesSql, esAdmin, sumarDias, validarRango } from './comun';
 
 /** Máximo de eventos que crea una repetición. */
 const MAX_REPETICIONES = 60;
+
+const textoHorario = (inicio?: string | null, fin?: string | null) =>
+  inicio ? `${inicio}${fin ? `–${fin}` : ''}` : 'todo el día';
+
+/** Las de prioridad alta primero (expresión SQL sobre planificaciones p). */
+const ORDEN_PRIORIDAD = `CASE p.prioridad WHEN 'ALTA' THEN 0 WHEN 'MEDIA' THEN 1 ELSE 2 END`;
 
 const SELECT_PLANIFICACION = `
   SELECT p.id, p.titulo, p.tipo_tarea_id, tt.nombre_tarea AS tipo, tt.color, tt.consume_insumos,
          p.lote_id, l.nombre_lote AS lote, p.planta_id, pl.codigo_planta AS planta,
          p.curso_id, c.nombre AS curso, p.fecha::text AS fecha, p.fecha_fin::text AS fecha_fin,
          to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio, to_char(p.hora_fin, 'HH24:MI') AS hora_fin,
-         p.serie_id, p.recomendacion_id, r.titulo AS recomendacion, p.estado, p.observacion,
+         p.serie_id, p.recomendacion_id, r.titulo AS recomendacion, p.estado, p.prioridad, p.observacion,
          u.nombres || ' ' || u.apellidos AS creado_por,
          coalesce((SELECT json_agg(json_build_object('insumo_id', i.id, 'nombre', i.nombre, 'unidad', i.unidad,
                                                      'cantidad', pi.cantidad_planificada::float8,
@@ -61,7 +67,7 @@ export class PlanificacionesService {
       `${SELECT_PLANIFICACION}
         WHERE p.estado = 'ACTIVA' AND p.fecha <= $2 AND coalesce(p.fecha_fin, p.fecha) >= $1
           AND ($3::int IS NULL OR p.lote_id = $3)
-        ORDER BY p.fecha, p.hora_inicio NULLS FIRST, p.id`,
+        ORDER BY p.fecha, ${ORDEN_PRIORIDAD}, p.hora_inicio NULLS FIRST, p.id`,
       [desde, hasta, loteId ?? null],
     );
   }
@@ -129,15 +135,34 @@ export class PlanificacionesService {
   /** Crea una tarea por estudiante con las fechas, el lote y el tipo de la planificación. */
   private async crearTareas(m: EntityManager, actor: UsuarioSesion, planificacionId: number, estudiantes: number[]) {
     if (!estudiantes.length) return;
-    await m.query(
+    const creadas: { id: number; usuario_id: number }[] = await m.query(
       `INSERT INTO tareas (lote_id, planta_id, usuario_id, tipo_tarea_id, fecha_inicio, fecha_fin,
                            estado, observacion, planificacion_id, asignado_por)
        SELECT p.lote_id, p.planta_id, e.id, p.tipo_tarea_id, p.fecha, coalesce(p.fecha_fin, p.fecha),
               'PENDIENTE', coalesce(p.observacion, p.titulo), p.id, $3
          FROM planificaciones p, unnest($2::int[]) AS e(id)
-        WHERE p.id = $1`,
+        WHERE p.id = $1
+       RETURNING id, usuario_id`,
       [planificacionId, estudiantes, actor.sub],
     );
+    await auditar(m, actor, ...creadas.map((t) => ({
+      tabla: 'tareas', accion: 'INSERT' as const, registroId: t.id,
+      descripcion: `Actividad ${planificacionId} asignada al estudiante ${t.usuario_id}`,
+    })));
+  }
+
+  /** Borra asignaciones y deja constancia de cada una. */
+  private async borrarTareas(m: EntityManager, actor: UsuarioSesion, planificacionId: number, filtro: string, params: unknown[]) {
+    const [borradas]: [{ id: number; usuario_id: number; estado: string }[], number] = await m.query(
+      `DELETE FROM tareas WHERE ${filtro} RETURNING id, usuario_id, estado`,
+      params,
+    );
+    await auditar(m, actor, ...borradas.map((t) => ({
+      tabla: 'tareas', accion: 'DELETE' as const, registroId: t.id,
+      descripcion: t.estado === 'CANCELADA'
+        ? `Asignación cancelada de la actividad ${planificacionId} al estudiante ${t.usuario_id} eliminada para reasignarla`
+        : `Estudiante ${t.usuario_id} quitado de la actividad ${planificacionId}`,
+    })));
   }
 
   // ------------------------------------------------------------------ crear
@@ -180,18 +205,32 @@ export class PlanificacionesService {
       }
       await this.validarEstudiantes(m, estudiantes);
 
+      // Sin prioridad elegida, la de la recomendación de la que sale (o MEDIA).
+      let prioridad: string = dto.prioridad ?? 'MEDIA';
+      if (!dto.prioridad && dto.recomendacion_id) {
+        const [rec] = await m.query(`SELECT prioridad FROM recomendaciones WHERE id = $1`, [dto.recomendacion_id]);
+        if (rec) prioridad = rec.prioridad;
+      }
+
       const ids: number[] = [];
       for (const fecha of fechas) {
         const [{ id }] = await m.query(
           `INSERT INTO planificaciones (titulo, tipo_tarea_id, lote_id, planta_id, curso_id, fecha, fecha_fin,
-                                        hora_inicio, hora_fin, serie_id, recomendacion_id, observacion, creado_por)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`,
+                                        hora_inicio, hora_fin, serie_id, recomendacion_id, observacion, creado_por,
+                                        prioridad)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id`,
           [
             dto.titulo, dto.tipo_tarea_id, dto.lote_id, dto.planta_id ?? null, dto.curso_id ?? null,
             fecha, duracion ? sumarDias(fecha, duracion) : null, dto.hora_inicio ?? null,
             dto.hora_fin ?? null, serieId, dto.recomendacion_id ?? null, dto.observacion ?? null, actor.sub,
+            prioridad,
           ],
         );
+        await auditar(m, actor, {
+          tabla: 'planificaciones', accion: 'INSERT', registroId: id,
+          descripcion: `Alta de la actividad «${dto.titulo}» del ${fecha} en el lote ${dto.lote_id}, prioridad ${prioridad}`
+            + (serieId ? ` (repetición ${ids.length + 1} de ${fechas.length})` : ''),
+        });
         if (dto.insumos?.length) await this.guardarInsumos(m, id, dto.insumos);
         await this.crearTareas(m, actor, id, estudiantes);
         ids.push(id);
@@ -202,7 +241,7 @@ export class PlanificacionesService {
 
   // ------------------------------------------------------------- actualizar
 
-  async actualizar(id: number, dto: ActualizarPlanificacionDto) {
+  async actualizar(actor: UsuarioSesion, id: number, dto: ActualizarPlanificacionDto) {
     return this.db.transaction(async (m) => {
       const actual = await this.obtener(id, m);
       if (actual.estado !== 'ACTIVA') throw new BadRequestException('La actividad está cancelada');
@@ -216,19 +255,37 @@ export class PlanificacionesService {
       }
       this.validarHoras(horaInicio, horaFin);
 
+      const prioridad = dto.prioridad ?? actual.prioridad;
       await m.query(
         `UPDATE planificaciones SET titulo = $2, fecha = $3, fecha_fin = $4, hora_inicio = $5, hora_fin = $6,
-                observacion = $7 WHERE id = $1`,
+                observacion = $7, prioridad = $8 WHERE id = $1`,
         [id, dto.titulo ?? actual.titulo, fecha, fechaFin, horaInicio, horaFin,
-         dto.observacion === undefined ? actual.observacion : dto.observacion],
+         dto.observacion === undefined ? actual.observacion : dto.observacion, prioridad],
       );
       // Las asignaciones que aún no terminan se mueven con la actividad.
-      await m.query(
+      const [, movidas]: [unknown, number] = await m.query(
         `UPDATE tareas SET fecha_inicio = $2, fecha_fin = coalesce($3::date, $2::date)
           WHERE planificacion_id = $1 AND estado IN ('PENDIENTE', 'EN_PROCESO')`,
         [id, fecha, fechaFin],
       );
       if (dto.insumos) await this.guardarInsumos(m, id, dto.insumos);
+      // El formulario siempre envía la lista; solo se menciona si cambió.
+      const firmaInsumos = (lista: { insumo_id: number; cantidad: number }[]) =>
+        lista.map((i) => `${i.insumo_id}:${Number(i.cantidad)}`).sort().join(',');
+      const insumosCambiaron = !!dto.insumos && firmaInsumos(dto.insumos) !== firmaInsumos(actual.insumos);
+      const detalles = [
+        fecha !== actual.fecha ? `fecha: ${actual.fecha} → ${fecha}` : '',
+        horaInicio !== actual.hora_inicio || horaFin !== actual.hora_fin
+          ? `horario: ${textoHorario(actual.hora_inicio, actual.hora_fin)} → ${textoHorario(horaInicio, horaFin)}`
+          : '',
+        prioridad !== actual.prioridad ? `prioridad: ${actual.prioridad} → ${prioridad}` : '',
+        insumosCambiaron ? 'insumos planificados actualizados' : '',
+        fecha !== actual.fecha && movidas ? `${movidas} asignaciones movidas` : '',
+      ].filter(Boolean);
+      await auditar(m, actor, {
+        tabla: 'planificaciones', accion: 'UPDATE', registroId: id,
+        descripcion: `Cambio de la actividad «${dto.titulo ?? actual.titulo}»${detalles.length ? ` (${detalles.join('; ')})` : ''}`,
+      });
       return this.obtener(id, m);
     });
   }
@@ -262,37 +319,49 @@ export class PlanificacionesService {
             `No se puede quitar a ${bloqueados.map((b) => b.nombre).join(', ')}: ya empezó la actividad`,
           );
         }
-        await m.query(`DELETE FROM tareas WHERE id = ANY($1)`, [aQuitar.map((a) => a.tarea_id)]);
+        await this.borrarTareas(m, actor, id, `id = ANY($1)`, [aQuitar.map((a) => a.tarea_id)]);
       }
       // Si alguna asignación se había cancelado antes, se elimina para volver a crearla.
-      await m.query(
-        `DELETE FROM tareas WHERE planificacion_id = $1 AND usuario_id = ANY($2) AND estado = 'CANCELADA'`,
-        [id, aAgregar],
+      await this.borrarTareas(
+        m, actor, id, `planificacion_id = $1 AND usuario_id = ANY($2) AND estado = 'CANCELADA'`, [id, aAgregar],
       );
       await this.crearTareas(m, actor, id, aAgregar);
-      if (dto.curso_id !== undefined) {
+      if (dto.curso_id !== undefined && dto.curso_id !== actual.curso_id) {
         await m.query(`UPDATE planificaciones SET curso_id = $2 WHERE id = $1`, [id, dto.curso_id]);
+        await auditar(m, actor, {
+          tabla: 'planificaciones', accion: 'UPDATE', registroId: id,
+          descripcion: `Curso de la actividad «${actual.titulo}»: ${actual.curso_id ?? 'ninguno'} → ${dto.curso_id ?? 'ninguno'}`,
+        });
       }
       return this.obtener(id, m);
     });
   }
 
   /** Cancela la actividad (y, si se pide, las siguientes de la misma serie). */
-  async cancelar(id: number, serie: boolean) {
+  async cancelar(actor: UsuarioSesion, id: number, serie: boolean) {
     return this.db.transaction(async (m) => {
       const actual = await this.obtener(id, m);
-      const filas: { id: number }[] = await m.query(
+      const filas: { id: number; fecha: string }[] = await m.query(
         `UPDATE planificaciones SET estado = 'CANCELADA'
           WHERE estado = 'ACTIVA'
             AND (id = $1 OR ($2 AND serie_id IS NOT NULL AND serie_id = $3 AND fecha >= $4))
-          RETURNING id`,
+          RETURNING id, fecha::text AS fecha`,
         [id, serie, actual.serie_id, actual.fecha],
-      ).then((r: [{ id: number }[], number]) => r[0]);
-      await m.query(
+      ).then((r: [{ id: number; fecha: string }[], number]) => r[0]);
+      const tareas: { planificacion_id: number }[] = await m.query(
         `UPDATE tareas SET estado = 'CANCELADA'
-          WHERE planificacion_id = ANY($1) AND estado IN ('PENDIENTE', 'EN_PROCESO')`,
+          WHERE planificacion_id = ANY($1) AND estado IN ('PENDIENTE', 'EN_PROCESO')
+          RETURNING planificacion_id`,
         [filas.map((f) => f.id)],
-      );
+      ).then((r: [{ planificacion_id: number }[], number]) => r[0]);
+      await auditar(m, actor, ...filas.map((f) => {
+        const asignaciones = tareas.filter((t) => t.planificacion_id === f.id).length;
+        return {
+          tabla: 'planificaciones', accion: 'UPDATE' as const, registroId: f.id,
+          descripcion: `Cancelación de la actividad «${actual.titulo}» del ${f.fecha}`
+            + (asignaciones ? ` (${asignaciones} asignaciones canceladas)` : ''),
+        };
+      }));
       return { canceladas: filas.length };
     });
   }
@@ -346,12 +415,23 @@ export class PlanificacionesService {
   }
 
   async descartar(actor: UsuarioSesion, dto: DescartarSugerenciaDto) {
-    await this.db.query(
-      `INSERT INTO recomendaciones_descartadas (lote_id, recomendacion_id, mes, descartado_por, motivo)
-       VALUES ($1, $2, date_trunc('month', $3::date)::date, $4, $5)
-       ON CONFLICT DO NOTHING`,
-      [dto.lote_id, dto.recomendacion_id, dto.fecha, actor.sub, dto.motivo ?? null],
-    );
+    await this.db.transaction(async (m) => {
+      const insertada: { mes: string }[] = await m.query(
+        `INSERT INTO recomendaciones_descartadas (lote_id, recomendacion_id, mes, descartado_por, motivo)
+         VALUES ($1, $2, date_trunc('month', $3::date)::date, $4, $5)
+         ON CONFLICT DO NOTHING
+         RETURNING to_char(mes, 'MM/YYYY') AS mes`,
+        [dto.lote_id, dto.recomendacion_id, dto.fecha, actor.sub, dto.motivo ?? null],
+      );
+      // La tabla no tiene id propio: se guarda el de la recomendación.
+      if (insertada.length) {
+        await auditar(m, actor, {
+          tabla: 'recomendaciones_descartadas', accion: 'INSERT', registroId: dto.recomendacion_id,
+          descripcion: `Sugerencia ${dto.recomendacion_id} descartada en el lote ${dto.lote_id} para ${insertada[0].mes}`
+            + (dto.motivo ? `: ${dto.motivo}` : ''),
+        });
+      }
+    });
     return { descartada: true };
   }
 }

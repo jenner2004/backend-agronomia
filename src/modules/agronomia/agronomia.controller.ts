@@ -30,6 +30,7 @@ import {
   DescartarSugerenciaDto,
   EstadoTareaDto,
   EstudiantesCursoDto,
+  FiltroReporteDto,
   MovimientoInsumoDto,
   RangoFechasDto,
   RecomendacionDto,
@@ -40,6 +41,7 @@ import { PlanificacionesService } from './planificaciones.service';
 import { InsumosService } from './insumos.service';
 import { CursosService } from './cursos.service';
 import { RecomendacionesService } from './recomendaciones.service';
+import { ReportesService } from './reportes.service';
 
 const enteroOpcional = new ParseIntPipe({ optional: true });
 
@@ -112,13 +114,13 @@ export class LotesController {
   }
 
   @Post()
-  crear(@Body() dto: CrearLoteDto) {
-    return this.servicio.crear(dto);
+  crear(@Req() req: RequestConUsuario, @Body() dto: CrearLoteDto) {
+    return this.servicio.crear(req.user, dto);
   }
 
   @Put(':id')
-  actualizar(@Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarLoteDto) {
-    return this.servicio.actualizar(id, dto);
+  actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarLoteDto) {
+    return this.servicio.actualizar(req.user, id, dto);
   }
 }
 
@@ -154,8 +156,12 @@ export class PlanificacionesController {
   }
 
   @Put(':id')
-  actualizar(@Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarPlanificacionDto) {
-    return this.servicio.actualizar(id, dto);
+  actualizar(
+    @Req() req: RequestConUsuario,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: ActualizarPlanificacionDto,
+  ) {
+    return this.servicio.actualizar(req.user, id, dto);
   }
 
   @Put(':id/asignaciones')
@@ -170,10 +176,11 @@ export class PlanificacionesController {
   /** ?serie=true cancela también las siguientes actividades de la misma repetición. */
   @Patch(':id/cancelar')
   cancelar(
+    @Req() req: RequestConUsuario,
     @Param('id', ParseIntPipe) id: number,
     @Query('serie', new DefaultValuePipe(false), ParseBoolPipe) serie: boolean,
   ) {
-    return this.servicio.cancelar(id, serie);
+    return this.servicio.cancelar(req.user, id, serie);
   }
 }
 
@@ -194,8 +201,8 @@ export class InsumosController {
   }
 
   @Put(':id')
-  actualizar(@Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarInsumoDto) {
-    return this.servicio.actualizar(id, dto);
+  actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: ActualizarInsumoDto) {
+    return this.servicio.actualizar(req.user, id, dto);
   }
 
   @Get(':id/movimientos')
@@ -255,6 +262,38 @@ export class CursosController {
 }
 
 @UseGuards(SesionGuard, PermisosGuard)
+@RequierePermisos('AGRO_REPORTES')
+@Controller('agronomia/reportes')
+export class ReportesController {
+  constructor(private readonly servicio: ReportesService) {}
+
+  @Get('cumplimiento')
+  cumplimiento(@Req() req: RequestConUsuario, @Query() filtro: FiltroReporteDto) {
+    return this.servicio.cumplimiento(req.user, filtro);
+  }
+
+  @Get('insumos')
+  insumos(@Req() req: RequestConUsuario, @Query() filtro: FiltroReporteDto) {
+    return this.servicio.insumos(req.user, filtro);
+  }
+
+  @Get('lote')
+  lote(@Req() req: RequestConUsuario, @Query() filtro: FiltroReporteDto) {
+    return this.servicio.lote(req.user, filtro);
+  }
+
+  @Get('estudiantes')
+  estudiantes(@Req() req: RequestConUsuario, @Query() filtro: FiltroReporteDto) {
+    return this.servicio.estudiantes(req.user, filtro);
+  }
+
+  @Get('recomendaciones')
+  recomendaciones(@Req() req: RequestConUsuario, @Query() filtro: FiltroReporteDto) {
+    return this.servicio.recomendaciones(req.user, filtro);
+  }
+}
+
+@UseGuards(SesionGuard, PermisosGuard)
 @RequierePermisos('AGRO_RECOMENDACIONES')
 @Controller('agronomia/recomendaciones')
 export class RecomendacionesController {
@@ -266,12 +305,12 @@ export class RecomendacionesController {
   }
 
   @Post()
-  crear(@Body() dto: RecomendacionDto) {
-    return this.servicio.crear(dto);
+  crear(@Req() req: RequestConUsuario, @Body() dto: RecomendacionDto) {
+    return this.servicio.crear(req.user, dto);
   }
 
   @Put(':id')
-  actualizar(@Param('id', ParseIntPipe) id: number, @Body() dto: RecomendacionDto) {
-    return this.servicio.actualizar(id, dto);
+  actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: RecomendacionDto) {
+    return this.servicio.actualizar(req.user, id, dto);
   }
 }

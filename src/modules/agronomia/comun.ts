@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import type { Request } from 'express';
+import type { DataSource, EntityManager } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { Role } from '../../common/enums/roles.enum';
 
@@ -30,3 +31,43 @@ export function sumarDias(fecha: string, dias: number) {
 }
 
 export const hoy = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Guayaquil' });
+
+/** Día (hora de Ecuador) en que se terminó la tarea con ese alias (expresión SQL). */
+export const diaFinalizacion = (t = 't') => `(${t}.fecha_finalizacion AT TIME ZONE 'America/Guayaquil')::date`;
+/** La tarea se terminó a más tardar en su fecha límite (expresión SQL; falsa si no se sabe cuándo). */
+export const terminadaATiempo = (t = 't') => `${diaFinalizacion(t)} <= ${t}.fecha_fin`;
+
+export interface EntradaAuditoria {
+  tabla: string;
+  accion: 'INSERT' | 'UPDATE' | 'DELETE';
+  registroId: number | null;
+  descripcion: string;
+}
+
+/**
+ * Deja constancia en la tabla auditoria (compartida por el grupo) de quién
+ * dio de alta, cambió o canceló algo. Se llama con el EntityManager de la
+ * transacción del cambio para que ambos se guarden juntos o ninguno.
+ *
+ * No se llena auditoria.tarea_id: su llave foránea no tiene ON DELETE y
+ * bloquearía quitar asignaciones; la tarea queda en tabla_afectada/registro_id.
+ */
+export async function auditar(
+  m: EntityManager | DataSource,
+  actor: UsuarioSesion,
+  ...entradas: EntradaAuditoria[]
+) {
+  if (!entradas.length) return;
+  await m.query(
+    `INSERT INTO auditoria (usuario_id, tabla_afectada, accion, registro_id, descripcion)
+     SELECT $1, t, a::auditoria_accion_enum, r, d
+       FROM unnest($2::text[], $3::text[], $4::int[], $5::text[]) AS e(t, a, r, d)`,
+    [
+      actor.sub,
+      entradas.map((e) => e.tabla),
+      entradas.map((e) => e.accion),
+      entradas.map((e) => e.registroId),
+      entradas.map((e) => e.descripcion),
+    ],
+  );
+}

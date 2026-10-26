@@ -7,7 +7,7 @@ import {
 import { DataSource, EntityManager } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { ConsumoInsumoDto } from './dto/agronomia.dto';
-import { esAdmin, escaparLike } from './comun';
+import { auditar, esAdmin, escaparLike, terminadaATiempo } from './comun';
 
 /** Orden de avance de una tarea: no se puede retroceder. */
 const ORDEN_ESTADO: Record<string, number> = { PENDIENTE: 0, EN_PROCESO: 1, FINALIZADA: 2 };
@@ -33,6 +33,9 @@ export class AgronomiaService {
                AND fecha_fin < current_date)::int AS tareas_vencidas,
            (SELECT count(*) FROM tareas WHERE estado = 'FINALIZADA'
                AND fecha_fin BETWEEN date_trunc('month', current_date) AND current_date)::int AS finalizadas_mes,
+           (SELECT count(*) FROM tareas WHERE estado = 'FINALIZADA'
+               AND fecha_fin BETWEEN date_trunc('month', current_date) AND current_date
+               AND ${terminadaATiempo('tareas')})::int AS a_tiempo_mes,
            (SELECT count(*) FROM tareas WHERE estado <> 'CANCELADA'
                AND fecha_fin BETWEEN date_trunc('month', current_date) AND current_date)::int AS programadas_mes,
            (SELECT count(*) FROM insumos WHERE estado = 'ACTIVO' AND stock_minimo > 0
@@ -50,7 +53,7 @@ export class AgronomiaService {
       this.db.query(
         `SELECT p.id, p.titulo, p.fecha::text AS fecha, to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio,
                 to_char(p.hora_fin, 'HH24:MI') AS hora_fin, tt.nombre_tarea AS tipo, tt.color,
-                l.nombre_lote AS lote,
+                l.nombre_lote AS lote, p.prioridad,
                 (SELECT count(*)::int FROM tareas t WHERE t.planificacion_id = p.id AND t.estado <> 'CANCELADA') AS asignados,
                 (SELECT count(*)::int FROM tareas t WHERE t.planificacion_id = p.id AND t.estado = 'FINALIZADA') AS finalizadas
            FROM planificaciones p
@@ -58,7 +61,8 @@ export class AgronomiaService {
            JOIN lotes l ON l.id = p.lote_id
           WHERE p.estado = 'ACTIVA' AND p.fecha <= current_date + 1
             AND coalesce(p.fecha_fin, p.fecha) >= current_date
-          ORDER BY p.fecha, p.hora_inicio NULLS FIRST LIMIT 20`,
+          ORDER BY p.fecha, CASE p.prioridad WHEN 'ALTA' THEN 0 WHEN 'MEDIA' THEN 1 ELSE 2 END,
+                   p.hora_inicio NULLS FIRST LIMIT 20`,
       ),
       this.db.query(
         `SELECT e.lote_id AS id, e.nombre_lote, e.etapa, e.edad_meses, e.cantidad_arboles,
@@ -133,6 +137,7 @@ export class AgronomiaService {
     return this.db.query(
       `SELECT t.id, t.estado, t.fecha_inicio::text AS fecha_inicio, t.fecha_fin::text AS fecha_fin,
               tt.nombre_tarea AS tipo, tt.color, l.nombre_lote AS lote, p.titulo,
+              coalesce(p.prioridad, 'MEDIA') AS prioridad,
               to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio, to_char(p.hora_fin, 'HH24:MI') AS hora_fin,
               coalesce(p.observacion, t.observacion) AS observacion,
               coalesce((SELECT json_agg(json_build_object('insumo_id', i.id, 'nombre', i.nombre, 'unidad', i.unidad,
@@ -166,12 +171,21 @@ export class AgronomiaService {
   }
 
   async cambiarEstado(actor: UsuarioSesion, id: number, estado: string) {
-    const tarea = await this.tareaAccesible(this.db, actor, id);
-    if (ORDEN_ESTADO[estado] < ORDEN_ESTADO[tarea.estado]) {
-      throw new BadRequestException('Una tarea no puede volver a un estado anterior');
-    }
-    await this.db.query(`UPDATE tareas SET estado = $2 WHERE id = $1`, [id, estado]);
-    return { id, estado };
+    return this.db.transaction(async (m) => {
+      const tarea = await this.tareaAccesible(m, actor, id);
+      if (ORDEN_ESTADO[estado] < ORDEN_ESTADO[tarea.estado]) {
+        throw new BadRequestException('Una tarea no puede volver a un estado anterior');
+      }
+      if (estado !== tarea.estado) {
+        // fecha_finalizacion la registra el trigger trg_tareas_fecha_finalizacion.
+        await m.query(`UPDATE tareas SET estado = $2 WHERE id = $1`, [id, estado]);
+        await auditar(m, actor, {
+          tabla: 'tareas', accion: 'UPDATE', registroId: id,
+          descripcion: `Estado de la tarea: ${tarea.estado} → ${estado}`,
+        });
+      }
+      return { id, estado };
+    });
   }
 
   /**
@@ -222,6 +236,12 @@ export class AgronomiaService {
           ],
         );
       }
+      await auditar(m, actor, {
+        tabla: 'tarea_insumos', accion: previo ? 'UPDATE' : 'INSERT', registroId: tareaInsumoId,
+        descripcion: previo
+          ? `Tarea ${id}: consumo de ${insumo.nombre} corregido de ${previo.usado} a ${dto.cantidad_usada} ${insumo.unidad}`
+          : `Tarea ${id}: consumo de ${dto.cantidad_usada} ${insumo.unidad} de ${insumo.nombre}`,
+      });
       return { tarea_id: id, insumo_id: dto.insumo_id, cantidad_usada: dto.cantidad_usada };
     });
   }

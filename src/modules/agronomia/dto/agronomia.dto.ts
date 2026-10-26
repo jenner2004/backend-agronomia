@@ -62,6 +62,14 @@ export class RangoFechasDto {
   lote_id?: number;
 }
 
+/** Filtros comunes de los reportes. */
+export class FiltroReporteDto extends RangoFechasDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  curso_id?: number;
+}
+
 // ------------------------------------------------------------------ lotes
 
 export class CrearLoteDto {
@@ -197,6 +205,11 @@ export class CrearPlanificacionDto {
   @IsInt()
   recomendacion_id?: number;
 
+  /** Si no se indica, se toma la de la recomendación o, sin ella, MEDIA. */
+  @IsOptional()
+  @IsIn(PRIORIDADES, { message: 'Prioridad inválida' })
+  prioridad?: (typeof PRIORIDADES)[number];
+
   @Transform(vacioANulo)
   @IsOptional()
   @IsInt()
@@ -246,6 +259,10 @@ export class ActualizarPlanificacionDto {
   @IsOptional()
   @Matches(HORA, MSJ_HORA)
   hora_fin?: string | null;
+
+  @IsOptional()
+  @IsIn(PRIORIDADES, { message: 'Prioridad inválida' })
+  prioridad?: (typeof PRIORIDADES)[number];
 
   @Transform(limpiar)
   @IsOptional()
