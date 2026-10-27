@@ -303,6 +303,16 @@ export class ResultadosController {
   ) {
     return this.servicio.validar(req.user, id, dto);
   }
+
+  /** Valida o anula de una vez los registros por revisar de una tarea (uno por planta). */
+  @Patch('tareas/:id/registros/validacion')
+  validarTarea(
+    @Req() req: RequestConUsuario,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: ValidacionRegistroDto,
+  ) {
+    return this.servicio.validarTarea(req.user, id, dto);
+  }
 }
 
 @UseGuards(SesionGuard, PermisosGuard)

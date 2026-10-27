@@ -38,7 +38,8 @@ export const hoy = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Ame
  */
 export const camposDelTipo = (tipo: string) => `coalesce((
   SELECT json_agg(json_build_object('campo', c.campo, 'etiqueta', c.etiqueta, 'unidad', c.unidad,
-                                    'obligatorio', c.obligatorio) ORDER BY c.orden, c.campo)
+                                    'obligatorio', c.obligatorio, 'opciones', c.opciones)
+                  ORDER BY c.orden, c.campo)
     FROM tipos_tarea_campos c WHERE c.tipo_tarea_id = ${tipo}), '[]')`;
 
 /** Plantas concretas de una actividad (expresión SQL; vacío = todo el lote). */
