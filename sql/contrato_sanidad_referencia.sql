@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS public.fito_catalogo (
   CONSTRAINT uq_fito_tipo_codigo UNIQUE (tipo, codigo)
 );
 CREATE INDEX IF NOT EXISTS idx_fito_tipo_estado ON public.fito_catalogo (tipo, estado);
+CREATE INDEX IF NOT EXISTS idx_fito_catalogo_insumo ON public.fito_catalogo (insumo_id);
 
 -- Bitácora de eventos de cada afectación. Una afectación = su fila DETECCION;
 -- los tratamientos y seguimientos apuntan a ella con afectacion_id.

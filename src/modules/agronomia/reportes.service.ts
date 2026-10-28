@@ -33,8 +33,13 @@ const FILTRO_TAREAS = `
   AND ($4::int IS NULL OR EXISTS (SELECT 1 FROM curso_estudiantes ce
                                    WHERE ce.curso_id = $4 AND ce.estudiante_id = t.usuario_id))`;
 
-/** Terminada con su resultado validado por el docente (expresión SQL). */
-const VALIDADA = `(t.estado = 'FINALIZADA' AND EXISTS (SELECT 1 FROM registros rg WHERE rg.tarea_id = t.id AND rg.estado = 'VALIDADO'))`;
+/**
+ * Terminada con su resultado validado por el docente (expresión SQL). Con una fila
+ * por planta, todas las que no se anularon deben estar validadas.
+ */
+const VALIDADA = `(t.estado = 'FINALIZADA'
+  AND EXISTS (SELECT 1 FROM registros rg WHERE rg.tarea_id = t.id AND rg.estado = 'VALIDADO')
+  AND NOT EXISTS (SELECT 1 FROM registros rg WHERE rg.tarea_id = t.id AND rg.estado = 'REGISTRADO'))`;
 
 export type Situacion = 'A_TIEMPO' | 'CON_ATRASO' | 'SIN_FECHA' | 'VENCIDA' | 'EN_CURSO' | 'CANCELADA';
 

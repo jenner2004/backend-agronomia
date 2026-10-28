@@ -14,6 +14,7 @@ interface CampoTipo {
   etiqueta: string;
   unidad: string | null;
   obligatorio: boolean;
+  opciones: { valor: string; etiqueta: string }[] | null;
 }
 
 /**
@@ -27,7 +28,8 @@ export class ResultadosService {
 
   private consulta(donde: string) {
     return `
-      SELECT rg.id, rg.tarea_id, rg.estado, rg.descripcion,
+      SELECT rg.id, rg.tarea_id, rg.estado, rg.descripcion, rg.planta_id, pr.codigo_planta,
+             rg.fecha_registro, rg.uuid,
              rg.entero_1, rg.entero_2, rg.entero_3, rg.decimal_1::float8 AS decimal_1, rg.decimal_2::float8 AS decimal_2,
              rg.texto_1, rg.texto_2, rg.fecha_1::text AS fecha_1, rg.fecha_2::text AS fecha_2,
              t.estado AS estado_tarea, t.fecha_inicio::text AS fecha_inicio, t.fecha_fin::text AS fecha_fin,
@@ -50,6 +52,7 @@ export class ResultadosService {
         JOIN lotes l ON l.id = t.lote_id
         JOIN usuarios u ON u.id = t.usuario_id
         LEFT JOIN planificaciones p ON p.id = t.planificacion_id
+        LEFT JOIN plantas pr ON pr.id = rg.planta_id
        WHERE ${donde}`;
   }
 
@@ -57,7 +60,14 @@ export class ResultadosService {
   private conEtiquetas(fila: Record<string, unknown> & { campos: CampoTipo[] }) {
     const datos = CAMPOS.filter((c) => fila[c] !== null && fila[c] !== undefined).map((c) => {
       const def = fila.campos.find((x) => x.campo === c);
-      return { campo: c, etiqueta: def?.etiqueta ?? c, unidad: def?.unidad ?? null, valor: fila[c] };
+      // En los campos de lista la app guarda el valor (FLOR_ABIERTA); se muestra su etiqueta.
+      const opcion = def?.opciones?.find((o) => o.valor === fila[c]);
+      return {
+        campo: c,
+        etiqueta: def?.etiqueta ?? c,
+        unidad: def?.unidad ?? null,
+        valor: opcion?.etiqueta ?? fila[c],
+      };
     });
     const faltan = fila.campos.filter((x) => x.obligatorio && (fila[x.campo] === null || fila[x.campo] === undefined));
     const resto = Object.fromEntries(Object.entries(fila).filter(([k]) => !CAMPOS.includes(k) && k !== 'campos'));
@@ -69,7 +79,7 @@ export class ResultadosService {
       `${this.consulta(`($1::registros_estado_enum IS NULL OR rg.estado = $1)
                          AND ($2::int IS NULL OR t.planificacion_id = $2)
                          AND ($3::int IS NULL OR t.lote_id = $3)`)}
-       ORDER BY t.fecha_finalizacion DESC NULLS LAST, rg.id DESC
+       ORDER BY t.fecha_finalizacion DESC NULLS LAST, t.id DESC, pr.fila NULLS FIRST, pr.columna, rg.id
        LIMIT 500`,
       [filtro.estado ?? null, filtro.planificacion_id ?? null, filtro.lote_id ?? null],
     );
@@ -92,27 +102,61 @@ export class ResultadosService {
     if (dto.estado === 'ANULADO' && !dto.motivo) {
       throw new BadRequestException('Indique el motivo para anular el registro');
     }
+    return this.db.transaction(async (m) => this.validarEn(m, actor, id, dto));
+  }
+
+  /**
+   * Valida o anula de una vez todos los registros por revisar de una tarea (uno
+   * por planta). Devuelve los registros cambiados.
+   */
+  async validarTarea(actor: UsuarioSesion, tareaId: number, dto: ValidacionRegistroDto) {
+    if (dto.estado === 'REGISTRADO') {
+      throw new BadRequestException('Solo se pueden validar o anular los registros de la tarea');
+    }
+    if (dto.estado === 'ANULADO' && !dto.motivo) {
+      throw new BadRequestException('Indique el motivo para anular los registros');
+    }
     return this.db.transaction(async (m) => {
-      const [actual] = await m.query(
-        `SELECT rg.estado, t.usuario_id, tt.nombre_tarea AS tipo
-           FROM registros rg JOIN tareas t ON t.id = rg.tarea_id JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id
-          WHERE rg.id = $1 FOR UPDATE OF rg`,
-        [id],
+      const filas: { id: number }[] = await m.query(
+        `SELECT id FROM registros WHERE tarea_id = $1 AND estado = 'REGISTRADO' ORDER BY id FOR UPDATE`,
+        [tareaId],
       );
-      if (!actual) throw new NotFoundException('Registro no encontrado');
-      if (actual.estado === dto.estado) {
-        throw new BadRequestException(`El registro ya está ${TEXTO_ESTADO[dto.estado]}`);
-      }
-      await m.query(`UPDATE registros SET estado = $2 WHERE id = $1`, [id, dto.estado]);
-      await auditar(m, actor, {
-        tabla: 'registros',
-        accion: 'UPDATE',
-        registroId: id,
-        descripcion:
-          `Registro de ${actual.tipo} ${TEXTO_ESTADO[dto.estado]} (antes ${TEXTO_ESTADO[actual.estado]})` +
-          (dto.motivo ? `. Motivo: ${dto.motivo}` : ''),
-      });
-      return this.obtener(id, m);
+      if (filas.length === 0) throw new BadRequestException('La tarea no tiene registros por revisar');
+      const cambiados: Awaited<ReturnType<ResultadosService["obtener"]>>[] = [];
+      for (const { id } of filas) cambiados.push(await this.validarEn(m, actor, id, dto));
+      return cambiados;
     });
+  }
+
+  private async validarEn(m: EntityManager, actor: UsuarioSesion, id: number, dto: ValidacionRegistroDto) {
+    const [actual] = await m.query(
+      `SELECT rg.estado, t.usuario_id, tt.nombre_tarea AS tipo, pl.codigo_planta
+         FROM registros rg JOIN tareas t ON t.id = rg.tarea_id JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id
+         LEFT JOIN plantas pl ON pl.id = rg.planta_id
+        WHERE rg.id = $1 FOR UPDATE OF rg`,
+      [id],
+    );
+    if (!actual) throw new NotFoundException('Registro no encontrado');
+    if (actual.estado === dto.estado) {
+      throw new BadRequestException(`El registro ya está ${TEXTO_ESTADO[dto.estado]}`);
+    }
+    try {
+      await m.query(`UPDATE registros SET estado = $2 WHERE id = $1`, [id, dto.estado]);
+    } catch (e) {
+      // uq_registros_pendiente_por_planta: ya hay otro registro por revisar de esa planta
+      if ((e as { code?: string }).code === '23505') {
+        throw new BadRequestException('Ya hay otro registro por revisar de esa tarea y planta');
+      }
+      throw e;
+    }
+    await auditar(m, actor, {
+      tabla: 'registros',
+      accion: 'UPDATE',
+      registroId: id,
+      descripcion:
+        `Registro de ${actual.tipo}${actual.codigo_planta ? ` (planta ${actual.codigo_planta})` : ''} ${TEXTO_ESTADO[dto.estado]} (antes ${TEXTO_ESTADO[actual.estado]})` +
+        (dto.motivo ? `. Motivo: ${dto.motivo}` : ''),
+    });
+    return this.obtener(id, m);
   }
 }

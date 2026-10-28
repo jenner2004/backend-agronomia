@@ -1,9 +1,11 @@
 -- =============================================================================
--- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 10
+-- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 11
 -- Solo toca tablas del módulo (lotes, plantas, tipos_tarea, tareas) y las del
 -- control de acceso que administra este proyecto (permisos, rol_permisos; y solo
 -- índices en carrera_permisos, usuario_permisos y usuarios).
--- No modifica tablas de otros módulos (registros, token_session, sensores…).
+-- No modifica tablas de otros módulos (token_session, sensores…). Excepción: la
+-- versión 11 agrega a «registros» las columnas y reglas que pidió Producción
+-- (Jordan, documento del 26/10); el contenido de los registros sigue siendo suyo.
 -- Solo AGREGA columnas, tablas, vistas, restricciones, datos y triggers (tareas, lotes).
 -- No borra nada del grupo.
 -- Las fechas de alta y cambio se registran en la tabla auditoria, no en columnas
@@ -700,6 +702,158 @@ ON CONFLICT (codigo) DO NOTHING;
 INSERT INTO public.rol_permisos (rol_id, permiso_id)
 SELECT r.id, p.id FROM public.roles r, public.permisos p
  WHERE r.nombre_rol IN ('ESTUDIANTE', 'DOCENTE') AND p.codigo = 'AGRO_CONSULTAR'
+ON CONFLICT DO NOTHING;
+
+-- -----------------------------------------------------------------------------
+-- 15. Producción (versión 11), según el documento de Jordan del 26/10:
+--     · registros: una fila por tarea y por planta, con quién la hizo, cuándo
+--       llegó y un uuid del celular (evita duplicados al sincronizar sin conexión).
+--     · tipos_tarea_campos: opciones de los campos de lista, fecha_1 = fecha de
+--       realización y las etiquetas finales de Producción. Tipo nuevo «Madurez».
+--     · El rol ESTUDIANTE recibe PROD_TAREAS (lo exige la app de Producción).
+-- -----------------------------------------------------------------------------
+ALTER TABLE public.registros
+  ADD COLUMN IF NOT EXISTS planta_id      integer REFERENCES public.plantas(id),
+  ADD COLUMN IF NOT EXISTS usuario_id     integer REFERENCES public.usuarios(id),
+  ADD COLUMN IF NOT EXISTS fecha_registro timestamptz NOT NULL DEFAULT now(),
+  ADD COLUMN IF NOT EXISTS uuid           uuid;
+-- Si Producción ya la había creado sin zona horaria, se convierte (hora de Ecuador)
+DO $$ BEGIN
+  IF (SELECT data_type FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'registros' AND column_name = 'fecha_registro')
+     = 'timestamp without time zone' THEN
+    ALTER TABLE public.registros
+      ALTER COLUMN fecha_registro TYPE timestamptz USING fecha_registro AT TIME ZONE 'America/Guayaquil';
+    UPDATE public.registros SET fecha_registro = now() WHERE fecha_registro IS NULL;
+    ALTER TABLE public.registros ALTER COLUMN fecha_registro SET DEFAULT now(),
+                                 ALTER COLUMN fecha_registro SET NOT NULL;
+  END IF;
+END $$;
+UPDATE public.registros SET estado = 'REGISTRADO' WHERE estado IS NULL;
+ALTER TABLE public.registros ALTER COLUMN estado SET NOT NULL;
+COMMENT ON COLUMN public.registros.planta_id      IS 'Planta del registro (una fila por tarea y planta). NULL = registro de toda la tarea.';
+COMMENT ON COLUMN public.registros.usuario_id     IS 'Estudiante que registró; debe ser el de la tarea (lo completa la base si llega vacío).';
+COMMENT ON COLUMN public.registros.fecha_registro IS 'Momento en que el registro llegó a la base.';
+COMMENT ON COLUMN public.registros.uuid           IS 'Identificador generado en el celular: evita duplicados al sincronizar sin conexión.';
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_registros_uuid ON public.registros (uuid);
+CREATE INDEX IF NOT EXISTS idx_registros_planta  ON public.registros (planta_id);
+CREATE INDEX IF NOT EXISTS idx_registros_usuario ON public.registros (usuario_id);
+-- Solo un registro por revisar por tarea y planta: la corrección es un UPDATE de ese
+-- registro (o uno nuevo si el anterior se anuló).
+CREATE UNIQUE INDEX IF NOT EXISTS uq_registros_pendiente_por_planta
+  ON public.registros (tarea_id, coalesce(planta_id, 0)) WHERE estado = 'REGISTRADO';
+
+-- El registro debe ser del estudiante de la tarea y de una planta de esa tarea:
+-- del lote de la tarea y, si la actividad eligió plantas, una de ellas.
+CREATE OR REPLACE FUNCTION public.registros_validar()
+RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  t record;
+BEGIN
+  SELECT ta.usuario_id, ta.lote_id, ta.planta_id, ta.planificacion_id INTO t
+    FROM public.tareas ta WHERE ta.id = NEW.tarea_id;
+  IF NOT FOUND THEN
+    RETURN NEW;  -- la FK de tarea_id da el error
+  END IF;
+  IF NEW.usuario_id IS NULL THEN
+    NEW.usuario_id := t.usuario_id;
+  ELSIF NEW.usuario_id <> t.usuario_id THEN
+    RAISE EXCEPTION 'El registro debe ser del estudiante asignado a la tarea %', NEW.tarea_id
+      USING ERRCODE = 'check_violation';
+  END IF;
+  IF NEW.planta_id IS NOT NULL THEN
+    IF NOT EXISTS (SELECT 1 FROM public.plantas pl WHERE pl.id = NEW.planta_id AND pl.lote_id = t.lote_id) THEN
+      RAISE EXCEPTION 'La planta % no es del lote de la tarea %', NEW.planta_id, NEW.tarea_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.planificacion_plantas pp WHERE pp.planificacion_id = t.planificacion_id)
+       AND NOT EXISTS (SELECT 1 FROM public.planificacion_plantas pp
+                        WHERE pp.planificacion_id = t.planificacion_id AND pp.planta_id = NEW.planta_id) THEN
+      RAISE EXCEPTION 'La planta % no está entre las plantas de la actividad', NEW.planta_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+    IF t.planificacion_id IS NULL AND t.planta_id IS NOT NULL AND t.planta_id <> NEW.planta_id THEN
+      RAISE EXCEPTION 'La tarea % es de otra planta', NEW.tarea_id USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS trg_registros_validar ON public.registros;
+CREATE TRIGGER trg_registros_validar
+  BEFORE INSERT OR UPDATE OF tarea_id, planta_id, usuario_id ON public.registros
+  FOR EACH ROW EXECUTE FUNCTION public.registros_validar();
+-- Los registros anteriores toman el estudiante de su tarea
+UPDATE public.registros rg SET usuario_id = t.usuario_id
+  FROM public.tareas t WHERE t.id = rg.tarea_id AND rg.usuario_id IS NULL;
+
+-- Opciones de los campos de lista: [{"valor": "FLOR_ABIERTA", "etiqueta": "Flor abierta"}, …].
+-- La app guarda el valor; el ERP muestra la etiqueta.
+ALTER TABLE public.tipos_tarea_campos ADD COLUMN IF NOT EXISTS opciones jsonb;
+DO $$ BEGIN
+  ALTER TABLE public.tipos_tarea_campos
+    ADD CONSTRAINT chk_tipos_tarea_campos_opciones CHECK (opciones IS NULL OR jsonb_typeof(opciones) = 'array');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+INSERT INTO public.tipos_tarea (nombre_tarea, descripcion, estado, consume_insumos, color, app_registro)
+VALUES ('Madurez', 'Seguimiento de la maduracion de los frutos de cada planta', 'ACTIVO', false, '#C0CA33', 'PRODUCCION')
+ON CONFLICT (nombre_tarea) DO NOTHING;
+
+-- Etiquetas finales de Producción (las que no se listan quedan como en la versión 9)
+INSERT INTO public.tipos_tarea_campos (tipo_tarea_id, campo, etiqueta, unidad, obligatorio, orden, opciones)
+SELECT t.id, c.campo, c.etiqueta, c.unidad, c.obligatorio, c.orden, c.opciones::jsonb
+  FROM (VALUES
+    ('Preparacion del Suelo', 'decimal_1', 'Área trabajada',            'ha',  true,  1, NULL),
+    ('Preparacion del Suelo', 'texto_1',   'Tipo de suelo',             NULL,  false, 2, NULL),
+    ('Preparacion del Suelo', 'entero_1',  'Hoyos o surcos preparados', 'u',   false, 3, NULL),
+    ('Siembra',               'entero_1',  'Plantas sembradas',         'u',   true,  1, NULL),
+    ('Siembra',               'texto_1',   'Material sembrado',         NULL,  false, 2, NULL),
+    ('Siembra',               'texto_2',   'Método de siembra',         NULL,  false, 3,
+     '[{"valor":"MANUAL","etiqueta":"Manual"},{"valor":"MECANICA","etiqueta":"Mecánica"}]'),
+    ('Riego',                 'decimal_1', 'Agua aplicada',             'L',   true,  1, NULL),
+    ('Riego',                 'texto_1',   'Método de riego',           NULL,  true,  2,
+     '[{"valor":"GOTEO","etiqueta":"Goteo"},{"valor":"ASPERSION","etiqueta":"Aspersión"},{"valor":"MANUAL","etiqueta":"Manual"},{"valor":"GRAVEDAD","etiqueta":"Gravedad"}]'),
+    ('Riego',                 'entero_1',  'Duración',                  'min', false, 3, NULL),
+    ('Fertilizacion',         'texto_1',   'Producto aplicado',         NULL,  true,  1, NULL),
+    ('Fertilizacion',         'decimal_1', 'Cantidad aplicada',         'kg',  false, 2, NULL),
+    ('Fertilizacion',         'texto_2',   'Método de aplicación',      NULL,  false, 3,
+     '[{"valor":"AL_SUELO","etiqueta":"Al suelo"},{"valor":"FOLIAR","etiqueta":"Foliar"},{"valor":"FERTIRRIEGO","etiqueta":"Fertirriego"}]'),
+    ('Floracion',             'entero_1',  'N.º de flores',             'u',   true,  1, NULL),
+    ('Floracion',             'texto_1',   'Estado de la flor',         NULL,  true,  2,
+     '[{"valor":"BOTON_FLORAL","etiqueta":"Botón floral"},{"valor":"FLOR_ABIERTA","etiqueta":"Flor abierta"},{"valor":"POLINIZADA","etiqueta":"Polinizada"},{"valor":"CAIDA","etiqueta":"Caída"}]'),
+    ('Fructificacion',        'entero_1',  'Frutos cuajados',           'u',   true,  1, NULL),
+    ('Fructificacion',        'entero_2',  'Frutos dañados',            'u',   false, 2, NULL),
+    ('Fructificacion',        'decimal_2', 'Tamaño promedio del fruto', 'cm',  false, 3, NULL),
+    ('Madurez',               'entero_1',  'Frutos maduros',            'u',   true,  1, NULL),
+    ('Madurez',               'texto_1',   'Estado de madurez',         NULL,  true,  2,
+     '[{"valor":"VERDE","etiqueta":"Verde"},{"valor":"SAZON","etiqueta":"Sazón"},{"valor":"MADURO","etiqueta":"Maduro"}]'),
+    ('Madurez',               'decimal_2', 'Tamaño promedio del fruto', 'cm',  false, 3, NULL),
+    ('Cosecha',               'entero_1',  'Frutos cosechados',         'u',   true,  1, NULL),
+    ('Cosecha',               'decimal_1', 'Peso cosechado',            'kg',  true,  2, NULL),
+    ('Cosecha',               'entero_2',  'Frutos descartados',        'u',   false, 3, NULL),
+    ('Cosecha',               'texto_1',   'Estado de madurez',         NULL,  false, 4,
+     '[{"valor":"VERDE","etiqueta":"Verde"},{"valor":"SAZON","etiqueta":"Sazón"},{"valor":"MADURO","etiqueta":"Maduro"}]'),
+    ('Cosecha',               'texto_2',   'Calidad',                   NULL,  false, 5,
+     '[{"valor":"BUENA","etiqueta":"Buena"},{"valor":"REGULAR","etiqueta":"Regular"},{"valor":"MALA","etiqueta":"Mala"}]')
+  ) AS c(tipo, campo, etiqueta, unidad, obligatorio, orden, opciones)
+  JOIN public.tipos_tarea t ON t.nombre_tarea = c.tipo
+ON CONFLICT (tipo_tarea_id, campo) DO UPDATE
+  SET etiqueta = EXCLUDED.etiqueta, unidad = EXCLUDED.unidad, obligatorio = EXCLUDED.obligatorio,
+      orden = EXCLUDED.orden, opciones = EXCLUDED.opciones;
+-- Con una fila por planta, «Flores por planta» sobra (es el N.º de flores de cada fila)
+DELETE FROM public.tipos_tarea_campos c USING public.tipos_tarea t
+ WHERE t.id = c.tipo_tarea_id AND t.nombre_tarea = 'Floracion' AND c.campo = 'entero_2';
+
+-- fecha_1 = fecha de realización en todos los tipos de Producción (la pone la app)
+INSERT INTO public.tipos_tarea_campos (tipo_tarea_id, campo, etiqueta, unidad, obligatorio, orden)
+SELECT id, 'fecha_1', 'Fecha de realización', NULL, true, 0
+  FROM public.tipos_tarea WHERE app_registro = 'PRODUCCION'
+ON CONFLICT (tipo_tarea_id, campo) DO UPDATE
+  SET etiqueta = EXCLUDED.etiqueta, obligatorio = true, orden = 0;
+
+INSERT INTO public.rol_permisos (rol_id, permiso_id)
+SELECT r.id, p.id FROM public.roles r, public.permisos p
+ WHERE r.nombre_rol = 'ESTUDIANTE' AND p.codigo = 'PROD_TAREAS'
 ON CONFLICT DO NOTHING;
 
 COMMIT;

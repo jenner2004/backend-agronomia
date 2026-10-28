@@ -31,6 +31,13 @@ const SELECT_TAREA = `
                         rg.decimal_2::float8 AS decimal_2, rg.texto_1, rg.texto_2, rg.descripcion,
                         rg.fecha_1::text AS fecha_1, rg.fecha_2::text AS fecha_2
                    FROM registros rg WHERE rg.tarea_id = t.id ORDER BY rg.id DESC LIMIT 1) r) AS registro,
+              coalesce((SELECT json_agg(r ORDER BY r.codigo_planta NULLS FIRST, r.id) FROM (
+                 SELECT rg.id, rg.planta_id, pl.codigo_planta, rg.estado, rg.uuid,
+                        rg.fecha_registro, rg.entero_1, rg.entero_2, rg.entero_3,
+                        rg.decimal_1::float8 AS decimal_1, rg.decimal_2::float8 AS decimal_2,
+                        rg.texto_1, rg.texto_2, rg.descripcion, rg.fecha_1::text AS fecha_1, rg.fecha_2::text AS fecha_2
+                   FROM registros rg LEFT JOIN plantas pl ON pl.id = rg.planta_id
+                  WHERE rg.tarea_id = t.id) r), '[]') AS registros,
               to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio, to_char(p.hora_fin, 'HH24:MI') AS hora_fin,
               coalesce(p.observacion, t.observacion) AS observacion,
               coalesce((SELECT json_agg(json_build_object('insumo_id', i.id, 'nombre', i.nombre, 'unidad', i.unidad,
