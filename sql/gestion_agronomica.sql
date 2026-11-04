@@ -1,11 +1,12 @@
 -- =============================================================================
--- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 11
+-- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 12
 -- Solo toca tablas del módulo (lotes, plantas, tipos_tarea, tareas) y las del
 -- control de acceso que administra este proyecto (permisos, rol_permisos; y solo
 -- índices en carrera_permisos, usuario_permisos y usuarios).
 -- No modifica tablas de otros módulos (token_session, sensores…). Excepción: la
 -- versión 11 agrega a «registros» las columnas y reglas que pidió Producción
--- (Jordan, documento del 26/10); el contenido de los registros sigue siendo suyo.
+-- (Jordan, documento del 26/10) y la 12 el motivo de anulación (mensaje del 04/11);
+-- el contenido de los registros sigue siendo suyo.
 -- Solo AGREGA columnas, tablas, vistas, restricciones, datos y triggers (tareas, lotes).
 -- No borra nada del grupo.
 -- Las fechas de alta y cambio se registran en la tabla auditoria, no en columnas
@@ -632,9 +633,9 @@ SELECT t.id, c.campo, c.etiqueta, c.unidad, c.obligatorio, c.orden
     ('Cosecha',               'decimal_1', 'Peso cosechado',             'kg',  true,  2),
     ('Cosecha',               'entero_2',  'Frutos descartados',         'u',   false, 3),
     ('Cosecha',               'texto_1',   'Estado de madurez',          NULL,  false, 4),
-    ('Poda',                  'entero_1',  'Plantas podadas',            'u',   true,  1),
+    ('Poda',                  'entero_1',  'Plantas podadas',            'u',   false, 1),
     ('Poda',                  'texto_1',   'Tipo de poda',               NULL,  false, 2),
-    ('Control Fitosanitario', 'entero_1',  'Plantas tratadas',           'u',   true,  1),
+    ('Control Fitosanitario', 'entero_1',  'Plantas tratadas',           'u',   false, 1),
     ('Control Fitosanitario', 'texto_1',   'Plaga o enfermedad tratada', NULL,  true,  2),
     ('Control Fitosanitario', 'texto_2',   'Método de aplicación',       NULL,  false, 3),
     ('Control de Malezas',    'decimal_1', 'Área desmalezada',           'm²',  false, 1),
@@ -762,6 +763,12 @@ BEGIN
     RAISE EXCEPTION 'El registro debe ser del estudiante asignado a la tarea %', NEW.tarea_id
       USING ERRCODE = 'check_violation';
   END IF;
+  -- Sin planta = registro de todo el lote: solo si la actividad no marcó plantas (v12)
+  IF NEW.planta_id IS NULL AND EXISTS (SELECT 1 FROM public.planificacion_plantas pp
+                                        WHERE pp.planificacion_id = t.planificacion_id) THEN
+    RAISE EXCEPTION 'La actividad de la tarea % tiene plantas marcadas: el registro debe indicar planta_id', NEW.tarea_id
+      USING ERRCODE = 'check_violation';
+  END IF;
   IF NEW.planta_id IS NOT NULL THEN
     IF NOT EXISTS (SELECT 1 FROM public.plantas pl WHERE pl.id = NEW.planta_id AND pl.lote_id = t.lote_id) THEN
       RAISE EXCEPTION 'La planta % no es del lote de la tarea %', NEW.planta_id, NEW.tarea_id
@@ -855,5 +862,36 @@ INSERT INTO public.rol_permisos (rol_id, permiso_id)
 SELECT r.id, p.id FROM public.roles r, public.permisos p
  WHERE r.nombre_rol = 'ESTUDIANTE' AND p.codigo = 'PROD_TAREAS'
 ON CONFLICT DO NOTHING;
+
+-- =============================================================================
+-- 16. Correcciones de registros (versión 12), según el mensaje de Jordan del 04/11:
+--  · Al anular un registro, el ERP guarda el motivo en el registro (lo ve el
+--    estudiante en mis-tareas) y devuelve la tarea a EN_PROCESO para corregirla
+--    con una fila nueva (eso lo hace el backend, no la base).
+--  · Un registro sin planta (todo el lote) solo vale si la actividad no marcó
+--    plantas: lo controla registros_validar() (sección 15).
+--  · «Plantas podadas» y «Plantas tratadas» dejan de ser obligatorias: con
+--    plantas marcadas hay una fila por planta y el número siempre sería 1.
+-- =============================================================================
+ALTER TABLE public.registros ADD COLUMN IF NOT EXISTS motivo_anulacion text;
+COMMENT ON COLUMN public.registros.motivo_anulacion IS
+  'Por qué el docente anuló el registro (solo con estado ANULADO). Lo escribe el ERP.';
+-- Los anulados antes de la v12 tienen el motivo solo en el texto de auditoria
+UPDATE public.registros rg SET motivo_anulacion = a.motivo
+  FROM (SELECT DISTINCT ON (registro_id) registro_id,
+               substring(descripcion FROM 'Motivo: (.*)$') AS motivo
+          FROM public.auditoria WHERE tabla_afectada = 'registros'
+         ORDER BY registro_id, id DESC) a
+ WHERE a.registro_id = rg.id AND rg.estado = 'ANULADO'
+   AND rg.motivo_anulacion IS NULL AND a.motivo IS NOT NULL;
+DO $$ BEGIN
+  ALTER TABLE public.registros ADD CONSTRAINT chk_registros_motivo_anulacion
+    CHECK (motivo_anulacion IS NULL OR estado = 'ANULADO');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+UPDATE public.tipos_tarea_campos c SET obligatorio = false
+  FROM public.tipos_tarea t
+ WHERE t.id = c.tipo_tarea_id AND c.campo = 'entero_1'
+   AND t.nombre_tarea IN ('Poda', 'Control Fitosanitario');
 
 COMMIT;

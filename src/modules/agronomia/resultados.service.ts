@@ -29,7 +29,7 @@ export class ResultadosService {
   private consulta(donde: string) {
     return `
       SELECT rg.id, rg.tarea_id, rg.estado, rg.descripcion, rg.planta_id, pr.codigo_planta,
-             rg.fecha_registro, rg.uuid,
+             rg.fecha_registro, rg.uuid, rg.motivo_anulacion,
              rg.entero_1, rg.entero_2, rg.entero_3, rg.decimal_1::float8 AS decimal_1, rg.decimal_2::float8 AS decimal_2,
              rg.texto_1, rg.texto_2, rg.fecha_1::text AS fecha_1, rg.fecha_2::text AS fecha_2,
              t.estado AS estado_tarea, t.fecha_inicio::text AS fecha_inicio, t.fecha_fin::text AS fecha_fin,
@@ -130,10 +130,10 @@ export class ResultadosService {
 
   private async validarEn(m: EntityManager, actor: UsuarioSesion, id: number, dto: ValidacionRegistroDto) {
     const [actual] = await m.query(
-      `SELECT rg.estado, t.usuario_id, tt.nombre_tarea AS tipo, pl.codigo_planta
+      `SELECT rg.estado, rg.tarea_id, t.estado AS estado_tarea, t.usuario_id, tt.nombre_tarea AS tipo, pl.codigo_planta
          FROM registros rg JOIN tareas t ON t.id = rg.tarea_id JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id
          LEFT JOIN plantas pl ON pl.id = rg.planta_id
-        WHERE rg.id = $1 FOR UPDATE OF rg`,
+        WHERE rg.id = $1 FOR UPDATE OF rg, t`,
       [id],
     );
     if (!actual) throw new NotFoundException('Registro no encontrado');
@@ -141,7 +141,12 @@ export class ResultadosService {
       throw new BadRequestException(`El registro ya está ${TEXTO_ESTADO[dto.estado]}`);
     }
     try {
-      await m.query(`UPDATE registros SET estado = $2 WHERE id = $1`, [id, dto.estado]);
+      // El motivo queda en el registro para que el estudiante lo vea en mis-tareas.
+      await m.query(`UPDATE registros SET estado = $2, motivo_anulacion = $3 WHERE id = $1`, [
+        id,
+        dto.estado,
+        dto.estado === 'ANULADO' ? dto.motivo : null,
+      ]);
     } catch (e) {
       // uq_registros_pendiente_por_planta: ya hay otro registro por revisar de esa planta
       if ((e as { code?: string }).code === '23505') {
@@ -157,6 +162,19 @@ export class ResultadosService {
         `Registro de ${actual.tipo}${actual.codigo_planta ? ` (planta ${actual.codigo_planta})` : ''} ${TEXTO_ESTADO[dto.estado]} (antes ${TEXTO_ESTADO[actual.estado]})` +
         (dto.motivo ? `. Motivo: ${dto.motivo}` : ''),
     });
+    // Anular = hay que corregirlo: la tarea vuelve a EN_PROCESO para que le
+    // aparezca pendiente al estudiante, que registra una fila nueva y la vuelve
+    // a finalizar (el trigger borra fecha_finalizacion y pone la nueva).
+    if (dto.estado === 'ANULADO' && actual.estado_tarea === 'FINALIZADA') {
+      await m.query(`UPDATE tareas SET estado = 'EN_PROCESO' WHERE id = $1`, [actual.tarea_id]);
+      await auditar(m, actor, {
+        tabla: 'tareas',
+        accion: 'UPDATE',
+        registroId: actual.tarea_id,
+        descripcion: `Estado de la tarea: FINALIZADA → EN_PROCESO (registro ${id} anulado, debe corregirse)`,
+      });
+      actual.estado_tarea = 'EN_PROCESO';
+    }
     return this.obtener(id, m);
   }
 }
