@@ -32,7 +32,7 @@ const SELECT_TAREA = `
                         rg.fecha_1::text AS fecha_1, rg.fecha_2::text AS fecha_2
                    FROM registros rg WHERE rg.tarea_id = t.id ORDER BY rg.id DESC LIMIT 1) r) AS registro,
               coalesce((SELECT json_agg(r ORDER BY r.codigo_planta NULLS FIRST, r.id) FROM (
-                 SELECT rg.id, rg.planta_id, pl.codigo_planta, rg.estado, rg.uuid,
+                 SELECT rg.id, rg.planta_id, pl.codigo_planta, rg.estado, rg.motivo_anulacion, rg.uuid,
                         rg.fecha_registro, rg.entero_1, rg.entero_2, rg.entero_3,
                         rg.decimal_1::float8 AS decimal_1, rg.decimal_2::float8 AS decimal_2,
                         rg.texto_1, rg.texto_2, rg.descripcion, rg.fecha_1::text AS fecha_1, rg.fecha_2::text AS fecha_2
