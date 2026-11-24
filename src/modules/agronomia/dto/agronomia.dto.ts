@@ -11,6 +11,7 @@ import {
   IsOptional,
   IsPositive,
   IsString,
+  IsUUID,
   Length,
   Matches,
   Max,
@@ -731,4 +732,76 @@ export class ConsumoInsumoDto {
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'Cantidad inválida' })
   @Min(0)
   cantidad_usada: number;
+}
+
+// ------------------------------------------------------------ fotos de evidencia (v13)
+
+/** Campos de texto del POST multipart /agronomia/evidencias (el archivo va en «archivo»). */
+export class SubirEvidenciaDto {
+  @IsUUID('all', { message: 'uuid debe ser un UUID' })
+  uuid: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'tarea_id debe ser un número' })
+  tarea_id?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'registro_id debe ser un número' })
+  registro_id?: number;
+
+  @IsOptional()
+  @IsUUID('all', { message: 'registro_uuid debe ser un UUID' })
+  registro_uuid?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'afectacion_evento_id debe ser un número' })
+  afectacion_evento_id?: number;
+
+  @IsOptional()
+  @IsISO8601({ strict: true }, { message: 'tomada_en debe ser fecha y hora ISO 8601' })
+  tomada_en?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 6 }, { message: 'Latitud inválida' })
+  @Min(-90)
+  @Max(90)
+  latitud?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 6 }, { message: 'Longitud inválida' })
+  @Min(-180)
+  @Max(180)
+  longitud?: number;
+}
+
+export class FiltroEvidenciasDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  tarea_id?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  registro_id?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  afectacion_evento_id?: number;
+}
+
+export class OcultarEvidenciaDto {
+  @IsBoolean()
+  oculta: boolean;
+
+  @IsOptional()
+  @IsString()
+  @Length(3, 300, { message: 'El motivo debe tener entre 3 y 300 caracteres' })
+  motivo?: string;
 }

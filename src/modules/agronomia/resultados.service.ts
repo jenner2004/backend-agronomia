@@ -3,6 +3,7 @@ import { DataSource, EntityManager } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { auditar, camposDelTipo, diaFinalizacion, plantasDeActividad } from './comun';
 import { FiltroResultadosDto, ValidacionRegistroDto } from './dto/agronomia.dto';
+import { EvidenciasService } from './evidencias.service';
 
 /** Columnas genéricas de `registros` que puede etiquetar `tipos_tarea_campos`. */
 const CAMPOS = ['entero_1', 'entero_2', 'entero_3', 'decimal_1', 'decimal_2', 'texto_1', 'texto_2', 'fecha_1', 'fecha_2'];
@@ -24,7 +25,16 @@ interface CampoTipo {
  */
 @Injectable()
 export class ResultadosService {
-  constructor(private readonly db: DataSource) {}
+  constructor(
+    private readonly db: DataSource,
+    private readonly evidencias: EvidenciasService,
+  ) {}
+
+  /** Agrega a cada registro las fotos de su tarea (v13): `evidencia` = mínimo, cuántas cuentan y la lista. */
+  private async conFotos<T extends Record<string, unknown>>(filas: T[], m: EntityManager | DataSource = this.db) {
+    const mapa = await this.evidencias.deTareas([...new Set(filas.map((f) => Number(f['tarea_id'])))], m);
+    return filas.map((f) => ({ ...f, evidencia: mapa.get(Number(f['tarea_id'])) }));
+  }
 
   private consulta(donde: string) {
     return `
@@ -83,13 +93,14 @@ export class ResultadosService {
        LIMIT 500`,
       [filtro.estado ?? null, filtro.planificacion_id ?? null, filtro.lote_id ?? null],
     );
-    return filas.map((f: Record<string, unknown> & { campos: CampoTipo[] }) => this.conEtiquetas(f));
+    return this.conFotos(filas.map((f: Record<string, unknown> & { campos: CampoTipo[] }) => this.conEtiquetas(f)));
   }
 
   async obtener(id: number, m: EntityManager | DataSource = this.db) {
     const [fila] = await m.query(this.consulta('rg.id = $1'), [id]);
     if (!fila) throw new NotFoundException('Registro no encontrado');
-    return this.conEtiquetas(fila);
+    const [conFotos] = await this.conFotos([this.conEtiquetas(fila)], m);
+    return conFotos;
   }
 
   /** Cuántos registros esperan revisión (para el panel y el menú). */

@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { auditar } from './comun';
+import { EvidenciasService, type Foto } from './evidencias.service';
 
 /** Filtro de afectaciones: por lote, por actividad (sus tareas) o por periodo de detección. */
 export interface FiltroAfectaciones {
@@ -27,6 +28,8 @@ export interface EventoAfectacion {
   observacion: string | null;
   estado: string;
   registrado_por: string | null;
+  /** Fotos de evidencia del evento (v13). */
+  fotos?: Foto[];
 }
 
 export interface Afectacion {
@@ -56,6 +59,8 @@ export interface Afectacion {
   activa: boolean;
   registrado_por: string | null;
   eventos: EventoAfectacion[];
+  /** Fotos de la detección (v13). */
+  fotos?: Foto[];
 }
 
 /** Reinspección sugerida de una afectación activa (va con las sugerencias del calendario). */
@@ -100,7 +105,10 @@ const PRIORIDAD_SEVERIDAD = { SEVERA: 'ALTA', MODERADA: 'MEDIA', LEVE: 'BAJA' } 
 export class SanidadService {
   private readonly log = new Logger(SanidadService.name);
 
-  constructor(private readonly db: DataSource) {}
+  constructor(
+    private readonly db: DataSource,
+    private readonly evidencias: EvidenciasService,
+  ) {}
 
   private async existe(m: EntityManager | DataSource = this.db) {
     const [{ existe }] = await m.query(
@@ -168,7 +176,14 @@ export class SanidadService {
         [f.lote_id ?? null, f.planificacion_id ?? null, f.desde ?? null, f.hasta ?? null],
       ),
     );
-    return afectaciones ? { disponible: true, afectaciones } : { disponible: false, afectaciones: [] };
+    if (!afectaciones) return { disponible: false, afectaciones: [] };
+    // Fotos de evidencia (v13) de la detección y de cada tratamiento o seguimiento.
+    const fotos = await this.evidencias.deEventos(afectaciones.flatMap((a) => [a.id, ...a.eventos.map((e) => e.id)]));
+    for (const a of afectaciones) {
+      a.fotos = fotos.get(a.id) ?? [];
+      for (const e of a.eventos) e.fotos = fotos.get(e.id) ?? [];
+    }
+    return { disponible: true, afectaciones };
   }
 
   /**

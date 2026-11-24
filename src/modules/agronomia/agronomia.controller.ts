@@ -4,6 +4,7 @@ import {
   Delete,
   DefaultValuePipe,
   Get,
+  HttpCode,
   Param,
   ParseBoolPipe,
   ParseIntPipe,
@@ -12,8 +13,14 @@ import {
   Put,
   Query,
   Req,
+  Res,
+  StreamableFile,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
 import { SesionGuard } from '../auth/guards/sesion.guard';
 import { PermisosGuard, RequierePermisos } from '../auth/guards/permisos.guard';
 import type { RequestConUsuario } from './comun';
@@ -35,13 +42,16 @@ import {
   EstadoTareaDto,
   EstudiantesCursoDto,
   FiltroAfectacionesDto,
+  FiltroEvidenciasDto,
   FiltroReporteDto,
   FiltroResultadosDto,
   MovimientoInsumoDto,
+  OcultarEvidenciaDto,
   RangoFechasDto,
   RecomendacionDto,
   RepartirTerrenoDto,
   RetirarDto,
+  SubirEvidenciaDto,
   ValidacionRegistroDto,
 } from './dto/agronomia.dto';
 import { AgronomiaService } from './agronomia.service';
@@ -55,6 +65,7 @@ import { TerrenosService } from './terrenos.service';
 import { ResultadosService } from './resultados.service';
 import { SanidadService } from './sanidad.service';
 import { CondicionesService } from './condiciones.service';
+import { EvidenciasService } from './evidencias.service';
 
 const enteroOpcional = new ParseIntPipe({ optional: true });
 
@@ -475,5 +486,58 @@ export class RecomendacionesController {
   @Put(':id')
   actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: RecomendacionDto) {
     return this.servicio.actualizar(req.user, id, dto);
+  }
+}
+
+/**
+ * Fotos de evidencia (v13). Las suben las apps de Producción y Sanidad directo
+ * al ERP; el docente las ve en Resultados y puede ocultarlas con un motivo.
+ */
+@UseGuards(SesionGuard, PermisosGuard)
+@Controller('agronomia/evidencias')
+export class EvidenciasController {
+  constructor(private readonly servicio: EvidenciasService) {}
+
+  // Cualquier usuario con sesión: el servicio comprueba que la tarea o el evento sean suyos.
+  @Post()
+  @UseInterceptors(FileInterceptor('archivo', { limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 12 } }))
+  async subir(
+    @Req() req: RequestConUsuario,
+    @UploadedFile() archivo: Express.Multer.File | undefined,
+    @Body() dto: SubirEvidenciaDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const { creada, foto } = await this.servicio.subir(req.user, archivo, dto);
+    res.status(creada ? 201 : 200);
+    return foto;
+  }
+
+  @Get()
+  listar(@Req() req: RequestConUsuario, @Query() filtro: FiltroEvidenciasDto) {
+    return this.servicio.listar(req.user, filtro);
+  }
+
+  @Get(':id/archivo')
+  async archivo(
+    @Req() req: RequestConUsuario,
+    @Param('id', ParseIntPipe) id: number,
+    @Res({ passthrough: true }) res: Response,
+    @Query('tam') tam?: string,
+  ) {
+    const datos = await this.servicio.archivo(req.user, id, tam === 'miniatura');
+    res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=86400' });
+    return new StreamableFile(datos);
+  }
+
+  @Delete(':id')
+  @HttpCode(204)
+  async borrar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number) {
+    await this.servicio.borrar(req.user, id);
+  }
+
+  @RequierePermisos('AGRO_ACTIVIDADES')
+  @Patch(':id/ocultar')
+  ocultar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: OcultarEvidenciaDto) {
+    return this.servicio.ocultar(req.user, id, dto);
   }
 }

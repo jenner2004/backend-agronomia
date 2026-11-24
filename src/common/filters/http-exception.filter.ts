@@ -79,10 +79,21 @@ export class HttpExceptionFilter implements ExceptionFilter {
         : (exceptionResponse as { message?: string | string[] }).message ||
           exception.message;
 
+    // Datos extra del error (p. ej. el 422 «Faltan fotos»: tarea_id, tiene, minimo).
+    const extra =
+      typeof exceptionResponse === 'object' && exceptionResponse !== null
+        ? Object.fromEntries(
+            Object.entries(exceptionResponse).filter(
+              ([k]) => !['message', 'statusCode', 'error', 'success', 'timestamp'].includes(k),
+            ),
+          )
+        : {};
+
     response.status(status).json({
       success: false,
       statusCode: status,
       message,
+      ...extra,
       timestamp: new Date().toISOString(),
     });
   }
