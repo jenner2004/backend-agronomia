@@ -1,0 +1,706 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  ServiceUnavailableException,
+  UnprocessableEntityException,
+  UnsupportedMediaTypeException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import sharp from 'sharp';
+import { DataSource, EntityManager } from 'typeorm';
+import type { UsuarioSesion } from '../auth/guards/sesion.guard';
+import { auditar } from './comun';
+import {
+  FiltroEvidenciasDto,
+  OcultarEvidenciaDto,
+  SubirEvidenciaDto,
+} from './dto/agronomia.dto';
+
+/** Máximo de fotos visibles por tarea o por evento (lo exige también el trigger de la base). */
+export const MAX_FOTOS = 5;
+const MAX_BYTES = 5 * 1024 * 1024;
+const LADO_MAYOR = 1600;
+const LADO_MINIATURA = 320;
+/** Rechaza imágenes con demasiados píxeles (bombas de descompresión). */
+const MAX_PIXELES = 50_000_000;
+const FORMATOS = ['jpeg', 'png', 'webp'];
+
+type Db = EntityManager | DataSource;
+
+/** Ficha de una foto tal como la devuelve la API. */
+export interface Foto {
+  id: number;
+  uuid: string;
+  tarea_id: number | null;
+  registro_id: number | null;
+  codigo_planta: string | null;
+  afectacion_evento_id: number | null;
+  usuario_id: number;
+  ancho: number;
+  alto: number;
+  tamano_bytes: number;
+  tomada_en: string | null;
+  subida_en: string;
+  oculta: boolean;
+  motivo_ocultar: string | null;
+  /** Cuenta para el mínimo y el máximo (visible y no es de un registro anulado). */
+  cuenta: boolean;
+  url: string;
+  url_miniatura: string;
+}
+
+/** Fotos de una tarea de Producción: mínimo del tipo, cuántas cuentan y la lista. */
+export interface EvidenciaTarea {
+  fotos_minimas: number;
+  fotos_visibles: number;
+  fotos_faltantes: number;
+  fotos: Foto[];
+}
+
+const SIN_EVIDENCIA: EvidenciaTarea = {
+  fotos_minimas: 0,
+  fotos_visibles: 0,
+  fotos_faltantes: 0,
+  fotos: [],
+};
+
+const SELECT_FOTO = `
+  SELECT f.id, f.uuid, f.tarea_id, f.registro_id, pl.codigo_planta, f.afectacion_evento_id, f.usuario_id,
+         f.ancho, f.alto, f.tamano_bytes, f.tomada_en, f.subida_en, f.oculta, f.motivo_ocultar,
+         (NOT f.oculta AND (rg.id IS NULL OR rg.estado::text <> 'ANULADO')) AS cuenta
+    FROM evidencias_foto f
+    LEFT JOIN registros rg ON rg.id = f.registro_id
+    LEFT JOIN plantas pl ON pl.id = rg.planta_id`;
+
+const conUrl = (f: Omit<Foto, 'url' | 'url_miniatura'>): Foto => ({
+  ...f,
+  url: `/agronomia/evidencias/${f.id}/archivo`,
+  url_miniatura: `/agronomia/evidencias/${f.id}/archivo?tam=miniatura`,
+});
+
+/**
+ * Fotos de evidencia (v13). El archivo va al disco del ERP (UPLOADS_DIR, por
+ * defecto backend-agronomia/uploads) y la base guarda solo su ficha en
+ * evidencias_foto. Mientras la base no tenga la v13, todo responde como si no
+ * hubiera fotos y la subida devuelve 503.
+ */
+@Injectable()
+export class EvidenciasService {
+  private readonly raiz: string;
+
+  constructor(
+    private readonly db: DataSource,
+    config: ConfigService,
+  ) {
+    this.raiz = path.resolve(
+      config.get<string>('UPLOADS_DIR') ?? path.join(process.cwd(), 'uploads'),
+    );
+  }
+
+  /** ¿La base tiene la v13? */
+  async disponible(m: Db = this.db): Promise<boolean> {
+    const [{ ok }] = await m.query(
+      `SELECT to_regclass('public.evidencias_foto') IS NOT NULL AS ok`,
+    );
+    return ok as boolean;
+  }
+
+  private async exigirDisponible(m: Db = this.db) {
+    if (!(await this.disponible(m))) {
+      throw new ServiceUnavailableException(
+        'La base de datos aún no tiene la versión 13 (fotos de evidencia): ejecute sql/gestion_agronomica.sql',
+      );
+    }
+  }
+
+  // ------------------------------------------------------------------ lectura
+
+  /** Fotos, mínimo y faltantes de varias tareas de Producción a la vez. */
+  async deTareas(
+    ids: number[],
+    m: Db = this.db,
+  ): Promise<Map<number, EvidenciaTarea>> {
+    const mapa = new Map<number, EvidenciaTarea>();
+    if (!ids.length) return mapa;
+    if (!(await this.disponible(m))) {
+      ids.forEach((id) => mapa.set(id, { ...SIN_EVIDENCIA, fotos: [] }));
+      return mapa;
+    }
+    const minimos: { id: number; minimo: number }[] = await m.query(
+      `SELECT t.id, CASE WHEN tt.app_registro = 'PRODUCCION' THEN tt.fotos_minimas ELSE 0 END AS minimo
+         FROM tareas t JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id WHERE t.id = ANY($1)`,
+      [ids],
+    );
+    const fotos: Omit<Foto, 'url' | 'url_miniatura'>[] = await m.query(
+      `${SELECT_FOTO} WHERE f.tarea_id = ANY($1) ORDER BY f.tarea_id, f.subida_en, f.id`,
+      [ids],
+    );
+    for (const { id, minimo } of minimos) {
+      const propias = fotos.filter((f) => f.tarea_id === id).map(conUrl);
+      const visibles = propias.filter((f) => f.cuenta).length;
+      mapa.set(id, {
+        fotos_minimas: minimo,
+        fotos_visibles: visibles,
+        fotos_faltantes: Math.max(minimo - visibles, 0),
+        fotos: propias,
+      });
+    }
+    return mapa;
+  }
+
+  /** Agrega fotos_minimas, fotos_visibles, fotos_faltantes y fotos a cada tarea. */
+  async adjuntarATareas<T extends { id: number }>(
+    tareas: T[],
+  ): Promise<(T & EvidenciaTarea)[]> {
+    const mapa = await this.deTareas(tareas.map((t) => t.id));
+    return tareas.map((t) => ({
+      ...t,
+      ...(mapa.get(t.id) ?? { ...SIN_EVIDENCIA, fotos: [] }),
+    }));
+  }
+
+  /** Fotos de varios eventos de Sanidad (vacío si la base no tiene la v13). */
+  async deEventos(ids: number[]): Promise<Map<number, Foto[]>> {
+    const mapa = new Map<number, Foto[]>();
+    if (!ids.length || !(await this.disponible())) return mapa;
+    const fotos: Omit<Foto, 'url' | 'url_miniatura'>[] = await this.db.query(
+      `${SELECT_FOTO} WHERE f.afectacion_evento_id = ANY($1) ORDER BY f.subida_en, f.id`,
+      [ids],
+    );
+    for (const f of fotos) {
+      const lista = mapa.get(f.afectacion_evento_id!) ?? [];
+      lista.push(conUrl(f));
+      mapa.set(f.afectacion_evento_id!, lista);
+    }
+    return mapa;
+  }
+
+  /** ¿La tarea tiene fotos? (para no borrarla al quitar a un estudiante de la actividad). */
+  async tareasConFotos(ids: number[], m: Db = this.db): Promise<number[]> {
+    if (!ids.length || !(await this.disponible(m))) return [];
+    const filas: { tarea_id: number }[] = await m.query(
+      `SELECT DISTINCT tarea_id FROM evidencias_foto WHERE tarea_id = ANY($1)`,
+      [ids],
+    );
+    return filas.map((f) => f.tarea_id);
+  }
+
+  /** Mínimo y fotos que cuentan de una tarea (para finalizarla). */
+  async cuentaTarea(
+    m: Db,
+    tareaId: number,
+  ): Promise<{ minimo: number; tiene: number } | null> {
+    if (!(await this.disponible(m))) return null;
+    const [fila] = await m.query(
+      `SELECT CASE WHEN tt.app_registro = 'PRODUCCION' THEN tt.fotos_minimas ELSE 0 END AS minimo,
+              fotos_visibles_tarea(t.id) AS tiene
+         FROM tareas t JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id WHERE t.id = $1`,
+      [tareaId],
+    );
+    return fila
+      ? { minimo: Number(fila.minimo), tiene: Number(fila.tiene) }
+      : null;
+  }
+
+  /** Lanza el 422 acordado con Producción si a la tarea le faltan fotos. */
+  async exigirMinimo(m: Db, tareaId: number) {
+    const c = await this.cuentaTarea(m, tareaId);
+    if (c && c.tiene < c.minimo) {
+      throw new UnprocessableEntityException({
+        message: 'Faltan fotos de evidencia',
+        tarea_id: tareaId,
+        tiene: c.tiene,
+        minimo: c.minimo,
+      });
+    }
+  }
+
+  async listar(
+    actor: UsuarioSesion,
+    filtro: FiltroEvidenciasDto,
+  ): Promise<Foto[]> {
+    const destinos = [
+      filtro.tarea_id,
+      filtro.registro_id,
+      filtro.afectacion_evento_id,
+    ].filter((x) => x != null);
+    if (destinos.length !== 1) {
+      throw new BadRequestException(
+        'Indique uno solo: tarea_id, registro_id o afectacion_evento_id',
+      );
+    }
+    if (!(await this.disponible())) return [];
+    if (filtro.registro_id != null) {
+      const [rg] = await this.db.query(
+        `SELECT tarea_id FROM registros WHERE id = $1`,
+        [filtro.registro_id],
+      );
+      if (!rg) throw new NotFoundException('Registro no encontrado');
+      await this.puedeVerTarea(actor, rg.tarea_id);
+    } else if (filtro.tarea_id != null) {
+      await this.puedeVerTarea(actor, filtro.tarea_id);
+    } else {
+      await this.puedeVerEvento(actor, filtro.afectacion_evento_id!);
+    }
+    const fotos: Omit<Foto, 'url' | 'url_miniatura'>[] = await this.db.query(
+      `${SELECT_FOTO}
+        WHERE ($1::int IS NULL OR f.tarea_id = $1) AND ($2::int IS NULL OR f.registro_id = $2)
+          AND ($3::int IS NULL OR f.afectacion_evento_id = $3)
+        ORDER BY f.subida_en, f.id`,
+      [
+        filtro.tarea_id ?? null,
+        filtro.registro_id ?? null,
+        filtro.afectacion_evento_id ?? null,
+      ],
+    );
+    return fotos.map(conUrl);
+  }
+
+  /** Archivo de la foto o de su miniatura, comprobando quién la pide. */
+  async archivo(
+    actor: UsuarioSesion,
+    id: number,
+    miniatura: boolean,
+  ): Promise<Buffer> {
+    await this.exigirDisponible();
+    const [f] = await this.db.query(
+      `SELECT tarea_id, afectacion_evento_id, ruta, ruta_miniatura FROM evidencias_foto WHERE id = $1`,
+      [id],
+    );
+    if (!f) throw new NotFoundException('Foto no encontrada');
+    if (f.tarea_id) await this.puedeVerTarea(actor, f.tarea_id);
+    else await this.puedeVerEvento(actor, f.afectacion_evento_id);
+    try {
+      return await readFile(
+        this.rutaAbsoluta(miniatura ? f.ruta_miniatura : f.ruta),
+      );
+    } catch {
+      throw new NotFoundException(
+        'El archivo de la foto no está en el servidor',
+      );
+    }
+  }
+
+  // ------------------------------------------------------------------ escritura
+
+  /**
+   * Sube una foto. Devuelve { creada, foto }: creada = false si ese uuid ya
+   * estaba subido con el mismo archivo (la app reintentó; responde 200).
+   */
+  async subir(
+    actor: UsuarioSesion,
+    archivo: Express.Multer.File | undefined,
+    dto: SubirEvidenciaDto,
+  ) {
+    await this.exigirDisponible();
+    if (!archivo?.buffer?.length)
+      throw new BadRequestException(
+        'Falta el archivo de la foto (campo «archivo»)',
+      );
+    if (archivo.size > MAX_BYTES)
+      throw new BadRequestException('La foto pesa más de 5 MB');
+    const deProduccion =
+      dto.tarea_id != null ||
+      dto.registro_id != null ||
+      dto.registro_uuid != null;
+    if (deProduccion === (dto.afectacion_evento_id != null)) {
+      throw new BadRequestException(
+        'Indique la tarea (tarea_id, registro_id o registro_uuid) o el evento de Sanidad (afectacion_evento_id), no ambos',
+      );
+    }
+    if (dto.registro_id != null && dto.registro_uuid != null) {
+      throw new BadRequestException(
+        'Envíe registro_id o registro_uuid, no los dos',
+      );
+    }
+    if ((dto.latitud == null) !== (dto.longitud == null)) {
+      throw new BadRequestException(
+        'Envíe latitud y longitud juntas, o ninguna',
+      );
+    }
+    if (dto.tomada_en && Date.parse(dto.tomada_en) > Date.now() + 5 * 60_000) {
+      throw new BadRequestException('tomada_en no puede ser futura');
+    }
+    const huella = createHash('sha256').update(archivo.buffer).digest('hex');
+
+    // ¿Reintento? Mismo uuid y mismo archivo = la misma foto.
+    const repetida = await this.porUuid(dto.uuid);
+    if (repetida) {
+      if (repetida.sha256 !== huella || repetida.usuario_id !== actor.sub) {
+        throw new ConflictException('Ese uuid ya está usado por otra foto');
+      }
+      return { creada: false, foto: await this.ficha(repetida.id) };
+    }
+
+    // Destino: se comprueba antes de procesar la imagen para responder rápido.
+    const destino = await this.resolverDestino(actor, dto);
+    const imagen = await this.procesar(archivo.buffer);
+
+    const mes = new Date()
+      .toLocaleDateString('en-CA', { timeZone: 'America/Guayaquil' })
+      .slice(0, 7);
+    const ruta = `evidencias/${mes.replace('-', '/')}/${dto.uuid.toLowerCase()}.jpg`;
+    const rutaMin = ruta.replace(/\.jpg$/, '_min.jpg');
+    await mkdir(path.dirname(this.rutaAbsoluta(ruta)), { recursive: true });
+    await writeFile(this.rutaAbsoluta(ruta), imagen.principal);
+    await writeFile(this.rutaAbsoluta(rutaMin), imagen.miniatura);
+
+    try {
+      const id = await this.db.transaction(async (m) => {
+        const [{ id: nuevo }] = await m.query(
+          `INSERT INTO evidencias_foto (uuid, tarea_id, registro_id, afectacion_evento_id, usuario_id, ruta,
+                                        ruta_miniatura, tamano_bytes, ancho, alto, sha256, tomada_en, latitud, longitud)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id`,
+          [
+            dto.uuid,
+            destino.tareaId,
+            destino.registroId,
+            destino.eventoId,
+            actor.sub,
+            ruta,
+            rutaMin,
+            imagen.principal.length,
+            imagen.ancho,
+            imagen.alto,
+            huella,
+            dto.tomada_en ?? null,
+            dto.latitud ?? null,
+            dto.longitud ?? null,
+          ],
+        );
+        await auditar(m, actor, {
+          tabla: 'evidencias_foto',
+          accion: 'INSERT',
+          registroId: nuevo,
+          descripcion: destino.tareaId
+            ? `Foto de evidencia de la tarea ${destino.tareaId}` +
+              (destino.registroId ? ` (registro ${destino.registroId})` : '')
+            : `Foto de evidencia del evento de Sanidad ${destino.eventoId}`,
+        });
+        return nuevo as number;
+      });
+      return { creada: true, foto: await this.ficha(id) };
+    } catch (e) {
+      await rm(this.rutaAbsoluta(ruta), { force: true });
+      await rm(this.rutaAbsoluta(rutaMin), { force: true });
+      const err = e as {
+        driverError?: { code?: string; constraint?: string; message?: string };
+      };
+      const code = err.driverError?.code;
+      // Dos subidas del mismo uuid a la vez: la otra ganó.
+      if (
+        code === '23505' &&
+        err.driverError?.constraint === 'uq_evidencias_foto_uuid'
+      ) {
+        const otra = await this.porUuid(dto.uuid);
+        if (otra && otra.sha256 === huella)
+          return { creada: false, foto: await this.ficha(otra.id) };
+        throw new ConflictException('Ese uuid ya está usado por otra foto');
+      }
+      if (code === '23514') {
+        const msg = err.driverError?.message ?? '';
+        if (msg.includes('máximo'))
+          throw new UnprocessableEntityException(
+            `Ya hay ${MAX_FOTOS} fotos visibles (máximo)`,
+          );
+        throw new ConflictException(
+          msg || 'La foto no cumple las reglas de la base',
+        );
+      }
+      throw e;
+    }
+  }
+
+  /** Borra una foto propia mientras la tarea no esté finalizada (o el evento siga por revisar). */
+  async borrar(actor: UsuarioSesion, id: number) {
+    await this.exigirDisponible();
+    const fila = await this.db.transaction(async (m) => {
+      const [f] = await m.query(
+        `SELECT f.id, f.usuario_id, f.tarea_id, f.afectacion_evento_id, f.ruta, f.ruta_miniatura, t.estado::text AS estado_tarea
+           FROM evidencias_foto f LEFT JOIN tareas t ON t.id = f.tarea_id
+          WHERE f.id = $1 FOR UPDATE OF f`,
+        [id],
+      );
+      if (!f) throw new NotFoundException('Foto no encontrada');
+      if (f.usuario_id !== actor.sub)
+        throw new ForbiddenException('Solo quien subió la foto puede borrarla');
+      if (f.tarea_id && f.estado_tarea === 'FINALIZADA') {
+        throw new ConflictException(
+          'La tarea ya está finalizada: la foto es parte del historial',
+        );
+      }
+      if (f.afectacion_evento_id) {
+        const [ev] = await m.query(
+          `SELECT estado::text AS estado FROM fito_afectaciones WHERE id = $1`,
+          [f.afectacion_evento_id],
+        );
+        if (ev && ev.estado !== 'REGISTRADO') {
+          throw new ConflictException(
+            'El evento ya fue revisado: la foto es parte del historial',
+          );
+        }
+      }
+      await m.query(`DELETE FROM evidencias_foto WHERE id = $1`, [id]);
+      await auditar(m, actor, {
+        tabla: 'evidencias_foto',
+        accion: 'DELETE',
+        registroId: id,
+        descripcion: f.tarea_id
+          ? `Foto de la tarea ${f.tarea_id} borrada por su autor`
+          : `Foto del evento ${f.afectacion_evento_id} borrada por su autor`,
+      });
+      return f as { ruta: string; ruta_miniatura: string };
+    });
+    await rm(this.rutaAbsoluta(fila.ruta), { force: true });
+    await rm(this.rutaAbsoluta(fila.ruta_miniatura), { force: true });
+  }
+
+  /**
+   * El docente oculta (con motivo) o vuelve a mostrar una foto. Si al ocultarla
+   * la tarea finalizada queda bajo el mínimo, vuelve a EN_PROCESO para que el
+   * estudiante suba otra (como al anular un registro).
+   */
+  async ocultar(actor: UsuarioSesion, id: number, dto: OcultarEvidenciaDto) {
+    await this.exigirDisponible();
+    if (dto.oculta && !dto.motivo?.trim())
+      throw new BadRequestException('Indique el motivo para ocultar la foto');
+    await this.db.transaction(async (m) => {
+      const [f] = await m.query(
+        `SELECT id, oculta, tarea_id, afectacion_evento_id FROM evidencias_foto WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      if (!f) throw new NotFoundException('Foto no encontrada');
+      if (f.oculta === dto.oculta) {
+        throw new BadRequestException(
+          dto.oculta ? 'La foto ya está oculta' : 'La foto ya está visible',
+        );
+      }
+      try {
+        await m.query(
+          `UPDATE evidencias_foto SET oculta = $2, motivo_ocultar = $3, oculta_por = $4 WHERE id = $1`,
+          [
+            id,
+            dto.oculta,
+            dto.oculta ? dto.motivo!.trim() : null,
+            dto.oculta ? actor.sub : null,
+          ],
+        );
+      } catch (e) {
+        if (
+          (e as { driverError?: { code?: string } }).driverError?.code ===
+          '23514'
+        ) {
+          throw new UnprocessableEntityException(
+            `Ya hay ${MAX_FOTOS} fotos visibles (máximo): oculte otra primero`,
+          );
+        }
+        throw e;
+      }
+      await auditar(m, actor, {
+        tabla: 'evidencias_foto',
+        accion: 'UPDATE',
+        registroId: id,
+        descripcion: dto.oculta
+          ? `Foto ocultada. Motivo: ${dto.motivo!.trim()}`
+          : 'Foto visible de nuevo',
+      });
+      if (dto.oculta && f.tarea_id) {
+        const [t] = await m.query(
+          `SELECT estado::text AS estado FROM tareas WHERE id = $1 FOR UPDATE`,
+          [f.tarea_id],
+        );
+        const c = await this.cuentaTarea(m, f.tarea_id);
+        if (t?.estado === 'FINALIZADA' && c && c.tiene < c.minimo) {
+          await m.query(
+            `UPDATE tareas SET estado = 'EN_PROCESO' WHERE id = $1`,
+            [f.tarea_id],
+          );
+          await auditar(m, actor, {
+            tabla: 'tareas',
+            accion: 'UPDATE',
+            registroId: f.tarea_id,
+            descripcion: `Estado de la tarea: FINALIZADA → EN_PROCESO (foto ${id} ocultada, faltan fotos de evidencia)`,
+          });
+        }
+      }
+    });
+    return this.ficha(id);
+  }
+
+  // ------------------------------------------------------------------ apoyo
+
+  private async ficha(id: number): Promise<Foto> {
+    const [f] = await this.db.query(`${SELECT_FOTO} WHERE f.id = $1`, [id]);
+    return conUrl(f);
+  }
+
+  private async porUuid(uuid: string) {
+    const [f] = await this.db.query(
+      `SELECT id, sha256, usuario_id FROM evidencias_foto WHERE uuid = $1`,
+      [uuid],
+    );
+    return f as { id: number; sha256: string; usuario_id: number } | undefined;
+  }
+
+  /** Comprueba tarea, registro o evento y que sean del usuario. */
+  private async resolverDestino(actor: UsuarioSesion, dto: SubirEvidenciaDto) {
+    if (dto.afectacion_evento_id != null) {
+      const [{ hay }] = await this.db.query(
+        `SELECT to_regclass('public.fito_afectaciones') IS NOT NULL AS hay`,
+      );
+      if (!hay)
+        throw new NotFoundException(
+          'El módulo de Sanidad aún no tiene su tabla de eventos',
+        );
+      const [ev] = await this.db.query(
+        `SELECT registrado_por, estado::text AS estado FROM fito_afectaciones WHERE id = $1`,
+        [dto.afectacion_evento_id],
+      );
+      if (!ev)
+        throw new NotFoundException('El evento de Sanidad no existe todavía');
+      if (ev.registrado_por !== actor.sub)
+        throw new ForbiddenException('Ese evento lo registró otra persona');
+      if (ev.estado === 'ANULADO')
+        throw new ConflictException(
+          'El evento está anulado: no acepta fotos nuevas',
+        );
+      return {
+        tareaId: null,
+        registroId: null,
+        eventoId: dto.afectacion_evento_id,
+      };
+    }
+
+    let tareaId = dto.tarea_id ?? null;
+    let registroId: number | null = null;
+    if (dto.registro_id != null || dto.registro_uuid != null) {
+      const [rg] = await this.db.query(
+        dto.registro_id != null
+          ? `SELECT id, tarea_id, estado::text AS estado FROM registros WHERE id = $1`
+          : `SELECT id, tarea_id, estado::text AS estado FROM registros WHERE uuid = $1`,
+        [dto.registro_id ?? dto.registro_uuid],
+      );
+      if (!rg)
+        throw new NotFoundException(
+          'El registro no existe todavía (¿aún no sincroniza?)',
+        );
+      if (tareaId != null && rg.tarea_id !== tareaId)
+        throw new ConflictException('El registro es de otra tarea');
+      if (rg.estado === 'ANULADO') {
+        throw new ConflictException(
+          'El registro está anulado: la foto va con el registro nuevo',
+        );
+      }
+      tareaId = rg.tarea_id;
+      registroId = rg.id;
+    }
+    const [t] = await this.db.query(
+      `SELECT usuario_id, estado::text AS estado FROM tareas WHERE id = $1`,
+      [tareaId],
+    );
+    if (!t) throw new NotFoundException('La tarea no existe');
+    if (t.usuario_id !== actor.sub)
+      throw new ForbiddenException('Esta tarea no está asignada a ti');
+    if (t.estado === 'CANCELADA')
+      throw new ConflictException('La tarea está cancelada');
+    const c = await this.cuentaTarea(this.db, tareaId!);
+    if (c && c.tiene >= MAX_FOTOS)
+      throw new UnprocessableEntityException(
+        `La tarea ya tiene ${MAX_FOTOS} fotos visibles (máximo)`,
+      );
+    return { tareaId, registroId, eventoId: null };
+  }
+
+  /** Revisa que sea una imagen real y la deja en JPEG de 1600 px como máximo, sin EXIF, más su miniatura. */
+  private async procesar(buffer: Buffer) {
+    let formato: string | undefined;
+    try {
+      formato = (
+        await sharp(buffer, { limitInputPixels: MAX_PIXELES }).metadata()
+      ).format;
+    } catch {
+      throw new UnsupportedMediaTypeException(
+        'El archivo no es una imagen válida',
+      );
+    }
+    if (!formato || !FORMATOS.includes(formato)) {
+      throw new UnsupportedMediaTypeException(
+        'Formato no admitido: envíe JPEG, PNG o WebP',
+      );
+    }
+    try {
+      // rotate() aplica la orientación de la cámara; sin withMetadata() no se copia el EXIF (ni el GPS).
+      const { data: principal, info } = await sharp(buffer, {
+        limitInputPixels: MAX_PIXELES,
+      })
+        .rotate()
+        .resize({
+          width: LADO_MAYOR,
+          height: LADO_MAYOR,
+          fit: 'inside',
+          withoutEnlargement: true,
+        })
+        .flatten({ background: '#ffffff' })
+        .jpeg({ quality: 80, mozjpeg: true })
+        .toBuffer({ resolveWithObject: true });
+      const miniatura = await sharp(principal)
+        .resize({
+          width: LADO_MINIATURA,
+          height: LADO_MINIATURA,
+          fit: 'inside',
+        })
+        .jpeg({ quality: 70, mozjpeg: true })
+        .toBuffer();
+      return { principal, miniatura, ancho: info.width, alto: info.height };
+    } catch {
+      throw new UnsupportedMediaTypeException('No se pudo procesar la imagen');
+    }
+  }
+
+  private rutaAbsoluta(relativa: string) {
+    const abs = path.resolve(this.raiz, relativa);
+    if (!abs.startsWith(this.raiz + path.sep))
+      throw new BadRequestException('Ruta de archivo inválida');
+    return abs;
+  }
+
+  /** La foto de una tarea la ve su estudiante o quien gestiona actividades. */
+  private async puedeVerTarea(actor: UsuarioSesion, tareaId: number) {
+    const [t] = await this.db.query(
+      `SELECT usuario_id FROM tareas WHERE id = $1`,
+      [tareaId],
+    );
+    if (!t) throw new NotFoundException('Tarea no encontrada');
+    if (
+      t.usuario_id !== actor.sub &&
+      !actor.permisos.includes('AGRO_ACTIVIDADES')
+    ) {
+      throw new ForbiddenException('No puedes ver las fotos de esta tarea');
+    }
+  }
+
+  /** La foto de un evento la ve quien lo registró, el docente o Sanidad. */
+  private async puedeVerEvento(actor: UsuarioSesion, eventoId: number) {
+    const [{ hay }] = await this.db.query(
+      `SELECT to_regclass('public.fito_afectaciones') IS NOT NULL AS hay`,
+    );
+    if (!hay) throw new NotFoundException('Evento no encontrado');
+    const [ev] = await this.db.query(
+      `SELECT registrado_por FROM fito_afectaciones WHERE id = $1`,
+      [eventoId],
+    );
+    if (!ev) throw new NotFoundException('Evento no encontrado');
+    const permitido = ['AGRO_ACTIVIDADES', 'AGRO_LOTES', 'FITO_REGISTRAR'].some(
+      (p) => actor.permisos.includes(p),
+    );
+    if (ev.registrado_por !== actor.sub && !permitido) {
+      throw new ForbiddenException('No puedes ver las fotos de este evento');
+    }
+  }
+}

@@ -9,6 +9,7 @@ import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { ConsumoInsumoDto } from './dto/agronomia.dto';
 import { auditar, camposDelTipo, esAdmin, escaparLike, plantasDeActividad, terminadaATiempo } from './comun';
 import { CondicionesService } from './condiciones.service';
+import { EvidenciasService } from './evidencias.service';
 
 /** Orden de avance de una tarea: no se puede retroceder. */
 const ORDEN_ESTADO: Record<string, number> = { PENDIENTE: 0, EN_PROCESO: 1, FINALIZADA: 2 };
@@ -64,6 +65,7 @@ export class AgronomiaService {
   constructor(
     private readonly db: DataSource,
     private readonly condiciones: CondicionesService,
+    private readonly evidencias: EvidenciasService,
   ) {}
 
   // ------------------------------------------------------------------ panel
@@ -199,8 +201,8 @@ export class AgronomiaService {
    * Cada una llega completa para la app que la registra: plantas, insumos,
    * datos a devolver (con su etiqueta) y lo que ya se registró.
    */
-  misTareas(actor: UsuarioSesion) {
-    return this.db.query(
+  async misTareas(actor: UsuarioSesion) {
+    const tareas = await this.db.query(
       `${SELECT_TAREA}
         WHERE t.usuario_id = $1 AND t.estado <> 'CANCELADA'
           AND (t.estado <> 'FINALIZADA' OR t.fecha_fin >= current_date - 7)
@@ -208,6 +210,8 @@ export class AgronomiaService {
         ORDER BY t.fecha_inicio NULLS LAST, p.hora_inicio NULLS FIRST, t.id`,
       [actor.sub],
     );
+    // Fotos de evidencia (v13): mínimo, cuántas cuentan y la lista de cada tarea.
+    return this.evidencias.adjuntarATareas(tareas);
   }
 
   /**
@@ -221,7 +225,8 @@ export class AgronomiaService {
     if (tarea.usuario_id !== actor.sub && !actor.permisos.includes('AGRO_ACTIVIDADES')) {
       throw new ForbiddenException('Esta tarea no está asignada a ti');
     }
-    return tarea;
+    const [conFotos] = await this.evidencias.adjuntarATareas([tarea]);
+    return conFotos;
   }
 
   /** La tarea si es del usuario o si este puede gestionar actividades. */
@@ -253,6 +258,8 @@ export class AgronomiaService {
         throw new BadRequestException('Una tarea no puede volver a un estado anterior');
       }
       if (estado !== tarea.estado) {
+        // v13: no se finaliza sin el mínimo de fotos de evidencia (422 con tarea_id, tiene y minimo).
+        if (estado === 'FINALIZADA') await this.evidencias.exigirMinimo(m, id);
         // Sin fecha, fecha_finalizacion la registra el trigger trg_tareas_fecha_finalizacion.
         await m.query(`UPDATE tareas SET estado = $2, fecha_finalizacion = $3 WHERE id = $1`, [
           id,

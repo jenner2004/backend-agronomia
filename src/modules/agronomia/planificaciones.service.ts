@@ -16,6 +16,7 @@ import {
 } from './dto/agronomia.dto';
 import { auditar, camposDelTipo, edadMesesSql, esAdmin, plantasDeActividad, sumarDias, validarRango } from './comun';
 import { SanidadService } from './sanidad.service';
+import { EvidenciasService } from './evidencias.service';
 
 /** Máximo de eventos que crea una repetición. */
 const MAX_REPETICIONES = 60;
@@ -64,6 +65,7 @@ export class PlanificacionesService {
   constructor(
     private readonly db: DataSource,
     private readonly sanidad: SanidadService,
+    private readonly evidencias: EvidenciasService,
   ) {}
 
   listar(desde: string, hasta: string, loteId?: number) {
@@ -357,6 +359,10 @@ export class PlanificacionesService {
           throw new BadRequestException(
             `No se puede quitar a ${bloqueados.map((b) => b.nombre).join(', ')}: ya empezó la actividad`,
           );
+        }
+        // v13: una tarea con fotos de evidencia tampoco se borra (la base lo impide).
+        if ((await this.evidencias.tareasConFotos(aQuitar.map((a) => a.tarea_id), m)).length) {
+          throw new BadRequestException('No se puede quitar a ese estudiante: ya subió fotos de evidencia');
         }
         await this.borrarTareas(m, actor, id, `id = ANY($1)`, [aQuitar.map((a) => a.tarea_id)]);
       }
