@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { auditar, camposDelTipo, diaFinalizacion, plantasDeActividad } from './comun';
@@ -128,6 +128,26 @@ export class ResultadosService {
     });
   }
 
+  /**
+   * ¿Postcosecha (Cárdenas) ya recibió la fruta de este registro? Lee su tabla
+   * `recepciones` solo si existe; mientras no exista responde false.
+   */
+  private async recibidaEnPostcosecha(m: EntityManager, registroId: number): Promise<boolean> {
+    // Se comprueba la columna antes de consultar: un error dentro de la
+    // transacción la dejaría abortada.
+    const [{ existe }] = await m.query(
+      `SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = 'public' AND table_name = 'recepciones'
+                         AND column_name = 'registro_id') AS existe`,
+    );
+    if (!existe) return false;
+    const [{ recibida }] = await m.query(
+      `SELECT EXISTS (SELECT 1 FROM recepciones WHERE registro_id = $1) AS recibida`,
+      [registroId],
+    );
+    return recibida as boolean;
+  }
+
   private async validarEn(m: EntityManager, actor: UsuarioSesion, id: number, dto: ValidacionRegistroDto) {
     const [actual] = await m.query(
       `SELECT rg.estado, rg.tarea_id, t.estado AS estado_tarea, t.usuario_id, tt.nombre_tarea AS tipo, pl.codigo_planta
@@ -139,6 +159,13 @@ export class ResultadosService {
     if (!actual) throw new NotFoundException('Registro no encontrado');
     if (actual.estado === dto.estado) {
       throw new BadRequestException(`El registro ya está ${TEXTO_ESTADO[dto.estado]}`);
+    }
+    // Acuerdo con Postcosecha: solo recibe cosechas validadas, y una cosecha ya
+    // recibida no puede volver a revisión ni anularse (su fruta ya se entregó o vendió).
+    if (actual.estado === 'VALIDADO' && (await this.recibidaEnPostcosecha(m, id))) {
+      throw new ConflictException(
+        'Esta cosecha ya fue recibida en Postcosecha: no se puede anular ni devolver a revisión',
+      );
     }
     try {
       // El motivo queda en el registro para que el estudiante lo vea en mis-tareas.
