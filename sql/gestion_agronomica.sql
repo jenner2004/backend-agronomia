@@ -1,12 +1,13 @@
 -- =============================================================================
--- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 12
+-- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 13
 -- Solo toca tablas del módulo (lotes, plantas, tipos_tarea, tareas) y las del
 -- control de acceso que administra este proyecto (permisos, rol_permisos; y solo
 -- índices en carrera_permisos, usuario_permisos y usuarios).
 -- No modifica tablas de otros módulos (token_session, sensores…). Excepción: la
 -- versión 11 agrega a «registros» las columnas y reglas que pidió Producción
 -- (Jordan, documento del 26/10) y la 12 el motivo de anulación (mensaje del 04/11);
--- el contenido de los registros sigue siendo suyo.
+-- el contenido de los registros sigue siendo suyo. La 13 agrega las fotos de evidencia
+-- (tabla evidencias_foto, del ERP), que solo referencian registros y fito_afectaciones.
 -- Solo AGREGA columnas, tablas, vistas, restricciones, datos y triggers (tareas, lotes).
 -- No borra nada del grupo.
 -- Las fechas de alta y cambio se registran en la tabla auditoria, no en columnas
@@ -893,5 +894,216 @@ UPDATE public.tipos_tarea_campos c SET obligatorio = false
   FROM public.tipos_tarea t
  WHERE t.id = c.tipo_tarea_id AND c.campo = 'entero_1'
    AND t.nombre_tarea IN ('Poda', 'Control Fitosanitario');
+
+
+-- =============================================================================
+-- 17. Fotos de evidencia (versión 13), acordado con Producción (Jordan, 24/11) y
+--     Sanidad (Ander). El archivo va en el disco del ERP
+--     (backend-agronomia/uploads/evidencias/AAAA/MM/<uuid>.jpg + miniatura); la base
+--     guarda solo la ficha. Las fotos entran SOLO por la API del ERP
+--     (POST /agronomia/evidencias): las apps no escriben en esta tabla.
+--  · Producción: la foto es de la TAREA (tarea_id). registro_id es opcional, para
+--    cuando la foto muestra una planta concreta. El mínimo (tipos_tarea.fotos_minimas)
+--    y el máximo (5) cuentan las fotos visibles de la tarea; una foto colgada de un
+--    registro ANULADO deja de contar (queda como historial).
+--  · Sanidad: la foto es de un EVENTO de fito_afectaciones (afectacion_evento_id);
+--    mínimo y máximo por evento.
+--  · El docente no aprueba foto por foto: valida el registro o el evento y puede
+--    ocultar una foto con motivo (no se borra el archivo).
+-- =============================================================================
+
+-- Fotos mínimas por tarea (Producción) o por evento ligado a una tarea (Sanidad).
+-- Los valores iniciales son EJEMPLOS que debe confirmar el tutor; se cargan solo la
+-- primera vez, para no pisar lo que se cambie después.
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_schema = 'public' AND table_name = 'tipos_tarea' AND column_name = 'fotos_minimas') THEN
+    ALTER TABLE public.tipos_tarea ADD COLUMN fotos_minimas smallint NOT NULL DEFAULT 0;
+    UPDATE public.tipos_tarea SET fotos_minimas = 1
+     WHERE nombre_tarea IN ('Cosecha', 'Poda', 'Control Fitosanitario', 'Embolsado de Frutos',
+                            'Inspeccion Fitosanitaria', 'Tratamiento Fitosanitario');
+  END IF;
+END $$;
+DO $$ BEGIN
+  ALTER TABLE public.tipos_tarea ADD CONSTRAINT chk_tipos_tarea_fotos_minimas CHECK (fotos_minimas BETWEEN 0 AND 5);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+COMMENT ON COLUMN public.tipos_tarea.fotos_minimas IS
+  'Fotos visibles que exige el ERP para finalizar cada tarea de este tipo (Producción) o en cada evento de Sanidad ligado a una tarea de este tipo. 0 = opcionales (máximo 5).';
+
+CREATE TABLE IF NOT EXISTS public.evidencias_foto (
+  id                   serial PRIMARY KEY,
+  uuid                 uuid         NOT NULL,
+  tarea_id             integer      REFERENCES public.tareas(id),
+  registro_id          integer      REFERENCES public.registros(id),
+  afectacion_evento_id integer,     -- FK a fito_afectaciones(id) si esa tabla existe (abajo)
+  usuario_id           integer      NOT NULL REFERENCES public.usuarios(id),
+  ruta                 varchar(200) NOT NULL,
+  ruta_miniatura       varchar(200) NOT NULL,
+  mime                 varchar(20)  NOT NULL DEFAULT 'image/jpeg',
+  tamano_bytes         integer      NOT NULL,
+  ancho                integer      NOT NULL,
+  alto                 integer      NOT NULL,
+  sha256               char(64)     NOT NULL,
+  tomada_en            timestamptz,
+  latitud              numeric(9,6),
+  longitud             numeric(9,6),
+  subida_en            timestamptz  NOT NULL DEFAULT now(),
+  oculta               boolean      NOT NULL DEFAULT false,
+  motivo_ocultar       text,
+  oculta_por           integer      REFERENCES public.usuarios(id),
+  CONSTRAINT uq_evidencias_foto_uuid UNIQUE (uuid),
+  CONSTRAINT uq_evidencias_foto_ruta UNIQUE (ruta),
+  -- De una tarea (Producción) o de un evento de Sanidad: exactamente uno
+  CONSTRAINT chk_evidencias_destino  CHECK (num_nonnulls(tarea_id, afectacion_evento_id) = 1),
+  CONSTRAINT chk_evidencias_registro CHECK (registro_id IS NULL OR tarea_id IS NOT NULL),
+  CONSTRAINT chk_evidencias_mime     CHECK (mime = 'image/jpeg'),
+  CONSTRAINT chk_evidencias_tamano   CHECK (tamano_bytes BETWEEN 1 AND 5242880),
+  CONSTRAINT chk_evidencias_medidas  CHECK (ancho BETWEEN 1 AND 1600 AND alto BETWEEN 1 AND 1600),
+  CONSTRAINT chk_evidencias_sha256   CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT chk_evidencias_rutas    CHECK (ruta ~ '^evidencias/[0-9]{4}/[0-9]{2}/[0-9a-f-]{36}\.jpg$'
+                                        AND ruta_miniatura ~ '^evidencias/[0-9]{4}/[0-9]{2}/[0-9a-f-]{36}_min\.jpg$'),
+  CONSTRAINT chk_evidencias_ubicacion CHECK (num_nonnulls(latitud, longitud) IN (0, 2)
+                                        AND (latitud IS NULL OR latitud BETWEEN -90 AND 90)
+                                        AND (longitud IS NULL OR longitud BETWEEN -180 AND 180)),
+  CONSTRAINT chk_evidencias_oculta   CHECK ((oculta AND motivo_ocultar IS NOT NULL AND oculta_por IS NOT NULL)
+                                        OR (NOT oculta AND motivo_ocultar IS NULL AND oculta_por IS NULL))
+);
+COMMENT ON TABLE public.evidencias_foto IS
+  'Fotos de evidencia (v13). El archivo está en uploads/ del ERP; aquí solo la ficha. Se escribe solo por la API del ERP.';
+COMMENT ON COLUMN public.evidencias_foto.uuid IS 'Lo genera la app al tomar la foto: si reenvía la misma, no se duplica.';
+COMMENT ON COLUMN public.evidencias_foto.tarea_id IS 'Tarea de Producción de la foto (cuenta para su mínimo y su máximo).';
+COMMENT ON COLUMN public.evidencias_foto.registro_id IS 'Opcional: registro (planta) que muestra la foto; debe ser de la misma tarea.';
+COMMENT ON COLUMN public.evidencias_foto.afectacion_evento_id IS 'Evento de fito_afectaciones (Sanidad): el id del evento, no el de la afectación.';
+COMMENT ON COLUMN public.evidencias_foto.usuario_id IS 'Quién la subió (sale del token).';
+COMMENT ON COLUMN public.evidencias_foto.ruta IS 'Archivo relativo a uploads/ (evidencias/AAAA/MM/<uuid>.jpg).';
+COMMENT ON COLUMN public.evidencias_foto.tomada_en IS 'Hora de la cámara, la manda la app.';
+COMMENT ON COLUMN public.evidencias_foto.oculta IS 'El docente la ocultó (no cuenta para el mínimo ni el máximo).';
+
+CREATE INDEX IF NOT EXISTS idx_evidencias_tarea      ON public.evidencias_foto (tarea_id);
+CREATE INDEX IF NOT EXISTS idx_evidencias_registro   ON public.evidencias_foto (registro_id);
+CREATE INDEX IF NOT EXISTS idx_evidencias_evento     ON public.evidencias_foto (afectacion_evento_id);
+CREATE INDEX IF NOT EXISTS idx_evidencias_usuario    ON public.evidencias_foto (usuario_id);
+CREATE INDEX IF NOT EXISTS idx_evidencias_oculta_por ON public.evidencias_foto (oculta_por);
+
+-- La FK a la tabla de Sanidad solo si ya existe (la crea el contrato de la v10).
+DO $$ BEGIN
+  IF to_regclass('public.fito_afectaciones') IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM pg_constraint WHERE conname = 'fk_evidencias_evento'
+                                     AND conrelid = 'public.evidencias_foto'::regclass) THEN
+    ALTER TABLE public.evidencias_foto ADD CONSTRAINT fk_evidencias_evento
+      FOREIGN KEY (afectacion_evento_id) REFERENCES public.fito_afectaciones(id);
+  END IF;
+END $$;
+
+-- Fotos que cuentan para una tarea: visibles y que no son de un registro anulado.
+CREATE OR REPLACE FUNCTION public.fotos_visibles_tarea(p_tarea integer)
+RETURNS integer LANGUAGE sql STABLE AS $$
+  SELECT count(*)::int
+    FROM public.evidencias_foto f
+    LEFT JOIN public.registros r ON r.id = f.registro_id
+   WHERE f.tarea_id = p_tarea AND NOT f.oculta
+     AND (r.id IS NULL OR r.estado::text <> 'ANULADO')
+$$;
+
+-- Reglas de la foto: registro de la misma tarea, nada anulado ni cancelado, solo la sube
+-- el dueño (el estudiante de la tarea o quien registró el evento) y máximo 5 visibles.
+CREATE OR REPLACE FUNCTION public.evidencias_validar()
+RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  r_tarea   integer;
+  r_estado  text;
+  t_usuario integer;
+  t_estado  text;
+  e_usuario integer;
+  e_estado  text;
+  visibles  integer;
+  cambia_destino boolean;
+BEGIN
+  cambia_destino := TG_OP = 'INSERT'
+    OR NEW.tarea_id IS DISTINCT FROM OLD.tarea_id
+    OR NEW.registro_id IS DISTINCT FROM OLD.registro_id
+    OR NEW.afectacion_evento_id IS DISTINCT FROM OLD.afectacion_evento_id;
+
+  IF NEW.registro_id IS NOT NULL THEN
+    SELECT tarea_id, estado::text INTO r_tarea, r_estado FROM public.registros WHERE id = NEW.registro_id;
+    IF FOUND THEN
+      IF NEW.tarea_id IS NULL THEN
+        NEW.tarea_id := r_tarea;  -- basta con mandar el registro
+      ELSIF NEW.tarea_id <> r_tarea THEN
+        RAISE EXCEPTION 'El registro % no es de la tarea %', NEW.registro_id, NEW.tarea_id
+          USING ERRCODE = 'check_violation';
+      END IF;
+    END IF;
+  END IF;
+
+  IF cambia_destino THEN
+    IF r_estado = 'ANULADO' THEN
+      RAISE EXCEPTION 'El registro % está anulado: la foto va con el registro nuevo', NEW.registro_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+    IF NEW.tarea_id IS NOT NULL THEN
+      -- FOR UPDATE: dos subidas a la vez no pasan juntas el máximo
+      SELECT usuario_id, estado::text INTO t_usuario, t_estado
+        FROM public.tareas WHERE id = NEW.tarea_id FOR UPDATE;
+      IF FOUND THEN
+        IF t_estado = 'CANCELADA' THEN
+          RAISE EXCEPTION 'La tarea % está cancelada', NEW.tarea_id USING ERRCODE = 'check_violation';
+        END IF;
+        IF NEW.usuario_id <> t_usuario THEN
+          RAISE EXCEPTION 'Solo el estudiante de la tarea % puede subir sus fotos', NEW.tarea_id
+            USING ERRCODE = 'check_violation';
+        END IF;
+      END IF;
+    ELSIF NEW.afectacion_evento_id IS NOT NULL THEN
+      IF to_regclass('public.fito_afectaciones') IS NULL THEN
+        RAISE EXCEPTION 'No existe la tabla fito_afectaciones (Sanidad)' USING ERRCODE = 'check_violation';
+      END IF;
+      EXECUTE 'SELECT registrado_por, estado::text FROM public.fito_afectaciones WHERE id = $1 FOR UPDATE'
+         INTO e_usuario, e_estado USING NEW.afectacion_evento_id;
+      IF e_estado = 'ANULADO' THEN
+        RAISE EXCEPTION 'El evento % está anulado', NEW.afectacion_evento_id USING ERRCODE = 'check_violation';
+      END IF;
+      IF e_usuario IS NOT NULL AND NEW.usuario_id <> e_usuario THEN
+        RAISE EXCEPTION 'Solo quien registró el evento % puede subir sus fotos', NEW.afectacion_evento_id
+          USING ERRCODE = 'check_violation';
+      END IF;
+    END IF;
+  END IF;
+
+  -- Máximo 5 visibles por tarea (sin contar las de registros anulados) o por evento
+  IF NOT NEW.oculta AND (cambia_destino OR OLD.oculta) THEN
+    IF NEW.tarea_id IS NOT NULL THEN
+      SELECT count(*) INTO visibles
+        FROM public.evidencias_foto f LEFT JOIN public.registros r ON r.id = f.registro_id
+       WHERE f.tarea_id = NEW.tarea_id AND NOT f.oculta AND f.id IS DISTINCT FROM NEW.id
+         AND (r.id IS NULL OR r.estado::text <> 'ANULADO');
+    ELSE
+      SELECT count(*) INTO visibles FROM public.evidencias_foto f
+       WHERE f.afectacion_evento_id = NEW.afectacion_evento_id AND NOT f.oculta AND f.id IS DISTINCT FROM NEW.id;
+    END IF;
+    IF visibles >= 5 THEN
+      RAISE EXCEPTION 'Ya hay 5 fotos visibles (máximo)' USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS trg_evidencias_validar ON public.evidencias_foto;
+CREATE TRIGGER trg_evidencias_validar
+  BEFORE INSERT OR UPDATE ON public.evidencias_foto
+  FOR EACH ROW EXECUTE FUNCTION public.evidencias_validar();
+
+-- Fotos que tiene y que le faltan a cada tarea de Producción (para Resultados y las apps).
+CREATE OR REPLACE VIEW public.v_tareas_evidencia AS
+SELECT t.id AS tarea_id,
+       t.tipo_tarea_id,
+       tt.fotos_minimas,
+       f.visibles AS fotos_visibles,
+       greatest(tt.fotos_minimas - f.visibles, 0) AS fotos_faltantes
+  FROM public.tareas t
+  JOIN public.tipos_tarea tt ON tt.id = t.tipo_tarea_id
+ CROSS JOIN LATERAL (SELECT public.fotos_visibles_tarea(t.id) AS visibles) f
+ WHERE tt.app_registro = 'PRODUCCION';
+COMMENT ON VIEW public.v_tareas_evidencia IS
+  'Fotos visibles y faltantes de cada tarea de Producción (v13). Las de Sanidad se cuentan por evento.';
 
 COMMIT;
