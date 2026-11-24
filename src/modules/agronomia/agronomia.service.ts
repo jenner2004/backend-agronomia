@@ -8,6 +8,7 @@ import { DataSource, EntityManager } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { ConsumoInsumoDto } from './dto/agronomia.dto';
 import { auditar, camposDelTipo, esAdmin, escaparLike, plantasDeActividad, terminadaATiempo } from './comun';
+import { CondicionesService } from './condiciones.service';
 
 /** Orden de avance de una tarea: no se puede retroceder. */
 const ORDEN_ESTADO: Record<string, number> = { PENDIENTE: 0, EN_PROCESO: 1, FINALIZADA: 2 };
@@ -60,12 +61,15 @@ const SELECT_TAREA = `
  */
 @Injectable()
 export class AgronomiaService {
-  constructor(private readonly db: DataSource) {}
+  constructor(
+    private readonly db: DataSource,
+    private readonly condiciones: CondicionesService,
+  ) {}
 
   // ------------------------------------------------------------------ panel
 
   async panel() {
-    const [[indicadores], alertas, agenda, lotes, semana] = await Promise.all([
+    const [[indicadores], alertasAgro, agenda, lotes, semana, ambientales] = await Promise.all([
       this.db.query(
         `SELECT
            (SELECT count(*) FROM tareas WHERE estado IN ('PENDIENTE', 'EN_PROCESO')
@@ -122,7 +126,13 @@ export class AgronomiaService {
                     AND p.fecha <= d::date AND coalesce(p.fecha_fin, p.fecha) >= d::date) AS actividades
            FROM generate_series(current_date, current_date + 6, interval '1 day') AS d`,
       ),
+      // Sensores de Monitoreo ambiental fuera de rango (vacío si su módulo no tiene datos).
+      this.condiciones.alertas(),
     ]);
+    // Las de prioridad alta primero; dentro de cada nivel, las ambientales (son de hoy) delante.
+    const alertas = [...ambientales, ...(alertasAgro as { nivel: string }[])].sort(
+      (a, b) => (a.nivel === 'ALTA' ? 0 : 1) - (b.nivel === 'ALTA' ? 0 : 1),
+    );
     return { indicadores, alertas, agenda, lotes, semana };
   }
 

@@ -4,6 +4,7 @@ import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { FiltroReporteDto } from './dto/agronomia.dto';
 import { diaFinalizacion, edadMesesSql, esAdmin, validarRango } from './comun';
 import { SanidadService } from './sanidad.service';
+import { CondicionesService } from './condiciones.service';
 
 /** Rango máximo de un reporte (un año y algo, para comparar semestres). */
 const MAX_DIAS = 400;
@@ -110,6 +111,7 @@ export class ReportesService {
   constructor(
     private readonly db: DataSource,
     private readonly sanidad: SanidadService,
+    private readonly condiciones: CondicionesService,
   ) {}
 
   /** Valida el rango y que un docente solo filtre por sus propios cursos. */
@@ -231,7 +233,7 @@ export class ReportesService {
   async lote(actor: UsuarioSesion, f: FiltroReporteDto) {
     if (!f.lote_id) throw new BadRequestException('Elija un lote para ver su hoja de vida');
     const params = await this.validar(actor, { ...f, curso_id: undefined });
-    const [[lote], actividades, sueltas, resumen, sanidad] = await Promise.all([
+    const [[lote], actividades, sueltas, resumen, sanidad, ambiente] = await Promise.all([
       this.db.query(
         `SELECT l.id, l.codigo_lote, l.nombre_lote, l.ubicacion, l.area_hectareas::float8 AS area_hectareas,
                 l.etapa, l.estado, l.cantidad_arboles, l.variedad, l.fecha_siembra::text AS fecha_siembra,
@@ -281,9 +283,11 @@ export class ReportesService {
       ),
       // Afectaciones que registró Sanidad en el periodo (vacío mientras no exista su tabla).
       this.sanidad.afectaciones({ lote_id: f.lote_id, desde: f.desde, hasta: f.hasta }),
+      // Temperatura y humedad por semana (sensores de Monitoreo ambiental; vacío si no hay).
+      this.condiciones.semanas(f.lote_id, f.desde, f.hasta),
     ]);
     if (!lote) throw new NotFoundException('Lote no encontrado');
-    return { lote, resumen: contar(resumen), actividades, tareas_sueltas: sueltas, sanidad };
+    return { lote, resumen: contar(resumen), actividades, tareas_sueltas: sueltas, sanidad, ambiente };
   }
 
   // -------------------------------------------------- 4. estudiantes

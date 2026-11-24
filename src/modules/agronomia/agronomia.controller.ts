@@ -54,6 +54,7 @@ import { ReportesService } from './reportes.service';
 import { TerrenosService } from './terrenos.service';
 import { ResultadosService } from './resultados.service';
 import { SanidadService } from './sanidad.service';
+import { CondicionesService } from './condiciones.service';
 
 const enteroOpcional = new ParseIntPipe({ optional: true });
 
@@ -119,7 +120,10 @@ export class AgronomiaController {
 @RequierePermisos('AGRO_LOTES')
 @Controller('agronomia/lotes')
 export class LotesController {
-  constructor(private readonly servicio: LotesService) {}
+  constructor(
+    private readonly servicio: LotesService,
+    private readonly condiciones: CondicionesService,
+  ) {}
 
   @RequierePermisos('AGRO_LOTES', 'AGRO_CONSULTAR')
   @Get()
@@ -131,6 +135,19 @@ export class LotesController {
   @Get(':id')
   detalle(@Param('id', ParseIntPipe) id: number) {
     return this.servicio.detalle(id);
+  }
+
+  /**
+   * Temperatura y humedad del suelo del lote (sensores de Monitoreo ambiental,
+   * solo lectura): última lectura de cada sensor y resumen diario de `dias` días (1 a 31, def. 7).
+   */
+  @RequierePermisos('AGRO_LOTES', 'AGRO_CONSULTAR')
+  @Get(':id/condiciones')
+  condicionesLote(
+    @Param('id', ParseIntPipe) id: number,
+    @Query('dias', new DefaultValuePipe(7), ParseIntPipe) dias: number,
+  ) {
+    return this.condiciones.lote(id, Math.min(Math.max(dias, 1), 31));
   }
 
   // El calendario y las apps de Producción y Sanidad también necesitan las plantas del lote.
