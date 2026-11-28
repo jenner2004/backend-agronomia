@@ -13,6 +13,7 @@ import {
   ResultadosController,
   EvidenciasController,
   TiposTareaController,
+  SensoresController,
 } from './agronomia.controller';
 import { AgronomiaService } from './agronomia.service';
 import { LotesService } from './lotes.service';
@@ -48,6 +49,7 @@ import { ConfiguracionService } from './configuracion.service';
     ResultadosController,
     EvidenciasController,
     TiposTareaController,
+    SensoresController,
   ],
   providers: [
     AgronomiaService,

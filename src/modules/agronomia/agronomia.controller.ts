@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -584,5 +585,25 @@ export class TiposTareaController {
   @Put(':id')
   actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: TipoTareaDto) {
     return this.servicio.actualizarTipo(req.user, id, dto);
+  }
+}
+
+/**
+ * Datos de los sensores de Monitoreo ambiental (Pallaroso), solo lectura: última
+ * lectura de cada sensor, su serie diaria y las lecturas recientes.
+ */
+@UseGuards(SesionGuard, PermisosGuard)
+@RequierePermisos('MONITOREO_CONSULTAR', 'AGRO_LOTES')
+@Controller('agronomia/sensores')
+export class SensoresController {
+  constructor(private readonly condiciones: CondicionesService) {}
+
+  @Get()
+  listar(
+    @Query('lote_id', enteroOpcional) loteId?: number,
+    @Query('dias', new DefaultValuePipe(7), ParseIntPipe) dias = 7,
+  ) {
+    if (dias < 1 || dias > 90) throw new BadRequestException('dias debe estar entre 1 y 90');
+    return this.condiciones.general(loteId, dias);
   }
 }

@@ -27,7 +27,8 @@ export type EstadoLectura =
 
 export interface SensorLote {
   id: number;
-  tipo: TipoAmbiental;
+  /** TEMPERATURA y HUMEDAD en el lote y las alertas; la pantalla de sensores trae también PH y LUMINOSIDAD. */
+  tipo: string;
   unidad: string | null;
   umbral_min: number | null;
   umbral_max: number | null;
@@ -150,6 +151,8 @@ export class CondicionesService {
   private async sensores(filtro: {
     loteId?: number;
     soloLotesActivos?: boolean;
+    /** Todas las variables (pantalla de sensores); por omisión solo temperatura y humedad. */
+    todasLasVariables?: boolean;
   }): Promise<SensorLote[] | null> {
     return this.leer(async () => {
       const filas: Record<string, unknown>[] = await this.db.query(
@@ -165,12 +168,12 @@ export class CondicionesService {
                 SELECT le.valor, le.fecha_registro FROM lecturas le
                  WHERE le.sensor_id = s.id ORDER BY le.fecha_registro DESC, le.id DESC LIMIT 1
            ) ul ON true
-          WHERE coalesce(d.activo, true) AND s.tipo::text = ANY($1::text[])
+          WHERE coalesce(d.activo, true) AND ($1::text[] IS NULL OR s.tipo::text = ANY($1::text[]))
             AND ($2::int IS NULL OR l.id = $2)
             AND (NOT $3::boolean OR l.estado = 'ACTIVO')
           ORDER BY l.nombre_lote, d.nombre, s.tipo::text DESC, s.id`,
         [
-          [...TIPOS_AMBIENTALES],
+          filtro.todasLasVariables ? null : [...TIPOS_AMBIENTALES],
           filtro.loteId ?? null,
           !!filtro.soloLotesActivos,
         ],
@@ -182,7 +185,7 @@ export class CondicionesService {
         const umbralMax = numero(f.umbral_max);
         return {
           id: f.id as number,
-          tipo: f.tipo as TipoAmbiental,
+          tipo: f.tipo as string,
           unidad: (f.unidad as string | null) ?? null,
           umbral_min: umbralMin,
           umbral_max: umbralMax,
@@ -219,8 +222,23 @@ export class CondicionesService {
 
     const sensores = await this.sensores({ loteId });
     if (!sensores) return vacio;
-    const series = await this.leer(async () => {
-      const filas: Record<string, unknown>[] = await this.db.query(
+    const porSensor = await this.series(sensores.map((s) => s.id), dias);
+    if (!porSensor) return vacio;
+    return {
+      disponible: true,
+      dias,
+      dias_reciente: DIAS_RECIENTE,
+      sensores: sensores.map((s) => ({
+        ...s,
+        serie: porSensor.get(s.id) ?? [],
+      })),
+    };
+  }
+
+  /** Promedio, mínimo y máximo por día (hora de Ecuador) de cada sensor en los últimos `dias` días. */
+  private async series(ids: number[], dias: number) {
+    const filas = await this.leer(async () => {
+      const r: Record<string, unknown>[] = await this.db.query(
         `SELECT le.sensor_id, (le.fecha_registro AT TIME ZONE ${ZONA})::date::text AS dia,
                 avg(le.valor)::float8 AS promedio, min(le.valor)::float8 AS minimo,
                 max(le.valor)::float8 AS maximo, count(*)::int AS lecturas
@@ -228,14 +246,13 @@ export class CondicionesService {
           WHERE le.sensor_id = ANY($1::int[])
             AND le.fecha_registro >= (((now() AT TIME ZONE ${ZONA})::date - ($2::int - 1)) AT TIME ZONE ${ZONA})
           GROUP BY 1, 2 ORDER BY 1, 2`,
-        [sensores.map((s) => s.id), dias],
+        [ids, dias],
       );
-      return filas;
+      return r;
     });
-    if (!series) return vacio;
-
+    if (!filas) return null;
     const porSensor = new Map<number, DiaSerie[]>();
-    for (const f of series) {
+    for (const f of filas) {
       const lista = porSensor.get(f.sensor_id as number) ?? [];
       lista.push({
         dia: f.dia as string,
@@ -246,14 +263,74 @@ export class CondicionesService {
       });
       porSensor.set(f.sensor_id as number, lista);
     }
+    return porSensor;
+  }
+
+  /**
+   * Pantalla de sensores: todos los sensores de los dispositivos activos (o de
+   * un lote) con su última lectura, su serie diaria y las últimas lecturas del
+   * periodo. Solo lectura: los rangos y los dispositivos son de Monitoreo.
+   */
+  async general(loteId: number | undefined, dias: number) {
+    const vacio = {
+      disponible: false,
+      dias,
+      dias_reciente: DIAS_RECIENTE,
+      dispositivos_inactivos: 0,
+      sensores: [] as (SensorLote & { serie: DiaSerie[] })[],
+      lecturas: [] as Record<string, unknown>[],
+    };
+    if (loteId) {
+      const [lote] = await this.db.query(`SELECT id FROM lotes WHERE id = $1`, [loteId]);
+      if (!lote) throw new NotFoundException('Lote no encontrado');
+    }
+    if (!(await this.existe())) return vacio;
+    const sensores = await this.sensores({ loteId, todasLasVariables: true });
+    if (!sensores) return vacio;
+    const ids = sensores.map((s) => s.id);
+    const [porSensor, lecturas, inactivos] = await Promise.all([
+      this.series(ids, dias),
+      this.leer(async () => {
+        const r: Record<string, unknown>[] = await this.db.query(
+          `SELECT le.id, le.sensor_id, s.tipo::text AS tipo, s.unidad, le.valor::float8 AS valor,
+                  to_char(le.fecha_registro AT TIME ZONE ${ZONA}, 'YYYY-MM-DD"T"HH24:MI:SS') || '-05:00' AS fecha,
+                  s.umbral_min::float8 AS umbral_min, s.umbral_max::float8 AS umbral_max,
+                  d.nombre AS dispositivo, l.nombre_lote AS lote
+             FROM lecturas le
+             JOIN sensores s ON s.id = le.sensor_id
+             JOIN dispositivos d ON d.id = s.dispositivo_id
+             JOIN lotes l ON l.id = d.lote_id
+            WHERE le.sensor_id = ANY($1::int[])
+              AND le.fecha_registro >= (((now() AT TIME ZONE ${ZONA})::date - ($2::int - 1)) AT TIME ZONE ${ZONA})
+            ORDER BY le.fecha_registro DESC, le.id DESC
+            LIMIT 200`,
+          [ids, dias],
+        );
+        return r;
+      }),
+      this.leer(async () => {
+        const [r] = await this.db.query(
+          `SELECT count(*)::int AS n FROM dispositivos d WHERE NOT coalesce(d.activo, true)
+              AND ($1::int IS NULL OR d.lote_id = $1)`,
+          [loteId ?? null],
+        );
+        return Number(r.n);
+      }),
+    ]);
+    if (!porSensor || !lecturas) return vacio;
     return {
       disponible: true,
       dias,
       dias_reciente: DIAS_RECIENTE,
-      sensores: sensores.map((s) => ({
-        ...s,
-        serie: porSensor.get(s.id) ?? [],
-      })),
+      dispositivos_inactivos: inactivos ?? 0,
+      sensores: sensores.map((s) => ({ ...s, serie: porSensor.get(s.id) ?? [] })),
+      lecturas: lecturas.map((l) => {
+        const valor = Number(l.valor);
+        return {
+          ...l,
+          estado: estadoLectura(valor, numero(l.umbral_min), numero(l.umbral_max)),
+        };
+      }),
     };
   }
 
@@ -287,14 +364,14 @@ export class CondicionesService {
       return {
         tipo: 'SENSOR_FUERA_RANGO' as const,
         nivel: riegoSugerido ? ('ALTA' as const) : ('MEDIA' as const),
-        titulo: `${NOMBRE[s.tipo]} ${bajo ? 'baja' : 'alta'} en ${s.lote}`,
+        titulo: `${NOMBRE[s.tipo as TipoAmbiental]} ${bajo ? 'baja' : 'alta'} en ${s.lote}`,
         detalle:
           `${texto(s.valor, s.unidad)} (${bajo ? 'mínimo' : 'máximo'} ${texto(limite as number, s.unidad)})` +
           ` · ${s.dispositivo} · ${hace(s.horas)}`,
         referencia_id: s.id,
         lote_id: s.lote_id,
         fecha: s.fecha ? s.fecha.slice(0, 10) : null,
-        variable: s.tipo,
+        variable: s.tipo as TipoAmbiental,
         estado: s.estado,
         tipo_tarea_id: riegoSugerido
           ? ((riego?.id as number | undefined) ?? null)
