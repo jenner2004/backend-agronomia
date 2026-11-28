@@ -6,10 +6,11 @@ import {
 } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
-import { ConsumoInsumoDto } from './dto/agronomia.dto';
+import { ConsumoInsumoDto, FiltroPanelDto } from './dto/agronomia.dto';
 import { auditar, camposDelTipo, esAdmin, escaparLike, plantasDeActividad, terminadaATiempo } from './comun';
 import { CondicionesService } from './condiciones.service';
 import { EvidenciasService } from './evidencias.service';
+import { ReportesService } from './reportes.service';
 
 /** Orden de avance de una tarea: no se puede retroceder. */
 const ORDEN_ESTADO: Record<string, number> = { PENDIENTE: 0, EN_PROCESO: 1, FINALIZADA: 2 };
@@ -66,76 +67,153 @@ export class AgronomiaService {
     private readonly db: DataSource,
     private readonly condiciones: CondicionesService,
     private readonly evidencias: EvidenciasService,
+    private readonly reportes: ReportesService,
   ) {}
 
   // ------------------------------------------------------------------ panel
 
-  async panel() {
-    const [[indicadores], alertasAgro, agenda, lotes, semana, ambientales] = await Promise.all([
-      this.db.query(
-        `SELECT
-           (SELECT count(*) FROM tareas WHERE estado IN ('PENDIENTE', 'EN_PROCESO')
-               AND fecha_inicio <= current_date AND coalesce(fecha_fin, fecha_inicio) >= current_date)::int AS tareas_hoy,
-           (SELECT count(*) FROM tareas WHERE estado IN ('PENDIENTE', 'EN_PROCESO')
-               AND fecha_fin < current_date)::int AS tareas_vencidas,
-           (SELECT count(*) FROM tareas WHERE estado = 'FINALIZADA'
-               AND fecha_fin BETWEEN date_trunc('month', current_date) AND current_date)::int AS finalizadas_mes,
-           (SELECT count(*) FROM tareas WHERE estado = 'FINALIZADA'
-               AND fecha_fin BETWEEN date_trunc('month', current_date) AND current_date
-               AND ${terminadaATiempo('tareas')})::int AS a_tiempo_mes,
-           (SELECT count(*) FROM tareas WHERE estado <> 'CANCELADA'
-               AND fecha_fin BETWEEN date_trunc('month', current_date) AND current_date)::int AS programadas_mes,
-           (SELECT count(*) FROM insumos WHERE estado = 'ACTIVO' AND stock_minimo > 0
-               AND stock_actual <= stock_minimo)::int AS insumos_bajo_minimo,
-           (SELECT count(*) FROM planificaciones p WHERE p.estado = 'ACTIVA'
-               AND p.fecha BETWEEN current_date AND current_date + 7
-               AND NOT EXISTS (SELECT 1 FROM tareas t WHERE t.planificacion_id = p.id))::int AS sin_asignar,
-           (SELECT count(*) FROM registros WHERE estado = 'REGISTRADO')::int AS por_revisar`,
-      ),
-      this.db.query(
-        `SELECT tipo, nivel, titulo, detalle, referencia_id, lote_id, fecha::text AS fecha
-           FROM v_alertas_agro
-          ORDER BY CASE nivel WHEN 'ALTA' THEN 0 ELSE 1 END, fecha NULLS LAST
-          LIMIT 50`,
-      ),
-      this.db.query(
-        `SELECT p.id, p.titulo, p.fecha::text AS fecha, to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio,
-                to_char(p.hora_fin, 'HH24:MI') AS hora_fin, tt.nombre_tarea AS tipo, tt.color,
-                l.nombre_lote AS lote, p.prioridad,
-                (SELECT count(*)::int FROM tareas t WHERE t.planificacion_id = p.id AND t.estado <> 'CANCELADA') AS asignados,
-                (SELECT count(*)::int FROM tareas t WHERE t.planificacion_id = p.id AND t.estado = 'FINALIZADA') AS finalizadas
-           FROM planificaciones p
-           JOIN tipos_tarea tt ON tt.id = p.tipo_tarea_id
-           JOIN lotes l ON l.id = p.lote_id
-          WHERE p.estado = 'ACTIVA' AND p.fecha <= current_date + 1
-            AND coalesce(p.fecha_fin, p.fecha) >= current_date
-          ORDER BY p.fecha, CASE p.prioridad WHEN 'ALTA' THEN 0 WHEN 'MEDIA' THEN 1 ELSE 2 END,
-                   p.hora_inicio NULLS FIRST LIMIT 20`,
-      ),
-      this.db.query(
-        `SELECT e.lote_id AS id, e.nombre_lote, e.etapa, e.edad_meses, e.cantidad_arboles,
-                (SELECT max(t.fecha_fin)::text FROM tareas t
-                  WHERE t.lote_id = e.lote_id AND t.estado = 'FINALIZADA') AS ultima_actividad,
-                (SELECT count(*)::int FROM tareas t WHERE t.lote_id = e.lote_id
-                    AND t.estado IN ('PENDIENTE', 'EN_PROCESO') AND t.fecha_fin < current_date) AS vencidas,
-                (SELECT count(*)::int FROM planificaciones p WHERE p.lote_id = e.lote_id AND p.estado = 'ACTIVA'
-                    AND p.fecha BETWEEN current_date AND current_date + 7) AS proximas
-           FROM v_lotes_edad e ORDER BY e.nombre_lote`,
-      ),
-      this.db.query(
-        `SELECT d::date::text AS fecha,
-                (SELECT count(*)::int FROM planificaciones p WHERE p.estado = 'ACTIVA'
-                    AND p.fecha <= d::date AND coalesce(p.fecha_fin, p.fecha) >= d::date) AS actividades
-           FROM generate_series(current_date, current_date + 6, interval '1 day') AS d`,
-      ),
-      // Sensores de Monitoreo ambiental fuera de rango (vacío si su módulo no tiene datos).
-      this.condiciones.alertas(),
-    ]);
-    // Las de prioridad alta primero; dentro de cada nivel, las ambientales (son de hoy) delante.
-    const alertas = [...ambientales, ...(alertasAgro as { nivel: string }[])].sort(
-      (a, b) => (a.nivel === 'ALTA' ? 0 : 1) - (b.nivel === 'ALTA' ? 0 : 1),
+  /**
+   * Panel de decisiones (HU03). Filtros opcionales: lote, tipo de actividad y
+   * periodo (por omisión el mes en curso). «Tareas de hoy» y «vencidas» son
+   * siempre a la fecha de hoy; el periodo mueve el cumplimiento y los gráficos.
+   */
+  async panel(actor: UsuarioSesion, f: FiltroPanelDto = {}) {
+    const lote = f.lote_id ?? null;
+    const tipo = f.tipo_tarea_id ?? null;
+    const [{ inicio_mes, fin_mes }] = await this.db.query(
+      `SELECT date_trunc('month', current_date)::date::text AS inicio_mes,
+              (date_trunc('month', current_date) + interval '1 month - 1 day')::date::text AS fin_mes`,
     );
-    return { indicadores, alertas, agenda, lotes, semana };
+    const desde: string = f.desde ?? inicio_mes;
+    const hasta: string = f.hasta ?? fin_mes;
+    const filtroT = `($1::int IS NULL OR t.lote_id = $1) AND ($2::int IS NULL OR t.tipo_tarea_id = $2)`;
+    const filtroP = `($1::int IS NULL OR p.lote_id = $1) AND ($2::int IS NULL OR p.tipo_tarea_id = $2)`;
+    // Gráficos: mismas cifras que el reporte de cumplimiento con los mismos filtros
+    // (valida también el rango: no al revés y como máximo 400 días).
+    const cumplimiento = await this.reportes.cumplimiento(actor, {
+      desde,
+      hasta,
+      lote_id: f.lote_id,
+      tipo_tarea_id: f.tipo_tarea_id,
+    });
+    const [[indicadores], alertasAgro, agenda, lotes, semana, ambientales, tendencia, registros] =
+      await Promise.all([
+        this.db.query(
+          `SELECT
+             (SELECT count(*) FROM tareas t WHERE t.estado IN ('PENDIENTE', 'EN_PROCESO') AND ${filtroT}
+                 AND t.fecha_inicio <= current_date AND coalesce(t.fecha_fin, t.fecha_inicio) >= current_date)::int AS tareas_hoy,
+             (SELECT count(*) FROM tareas t WHERE t.estado IN ('PENDIENTE', 'EN_PROCESO') AND ${filtroT}
+                 AND t.fecha_fin < current_date)::int AS tareas_vencidas,
+             (SELECT count(*) FROM tareas t WHERE t.estado = 'FINALIZADA' AND ${filtroT}
+                 AND t.fecha_fin BETWEEN $3::date AND least($4::date, current_date))::int AS finalizadas_mes,
+             (SELECT count(*) FROM tareas t WHERE t.estado = 'FINALIZADA' AND ${filtroT}
+                 AND t.fecha_fin BETWEEN $3::date AND least($4::date, current_date)
+                 AND ${terminadaATiempo('t')})::int AS a_tiempo_mes,
+             (SELECT count(*) FROM tareas t WHERE t.estado <> 'CANCELADA' AND ${filtroT}
+                 AND t.fecha_fin BETWEEN $3::date AND least($4::date, current_date))::int AS programadas_mes,
+             (SELECT count(*) FROM insumos WHERE estado = 'ACTIVO' AND stock_minimo > 0
+                 AND stock_actual <= stock_minimo)::int AS insumos_bajo_minimo,
+             (SELECT count(*) FROM planificaciones p WHERE p.estado = 'ACTIVA' AND ${filtroP}
+                 AND p.fecha BETWEEN current_date AND current_date + 7
+                 AND NOT EXISTS (SELECT 1 FROM tareas t WHERE t.planificacion_id = p.id))::int AS sin_asignar,
+             (SELECT count(*) FROM registros rg JOIN tareas t ON t.id = rg.tarea_id
+               WHERE rg.estado = 'REGISTRADO' AND ${filtroT})::int AS por_revisar`,
+          [lote, tipo, desde, hasta],
+        ),
+        this.db.query(
+          `SELECT tipo, nivel, titulo, detalle, referencia_id, lote_id, fecha::text AS fecha
+             FROM v_alertas_agro
+            WHERE $1::int IS NULL OR lote_id = $1
+            ORDER BY CASE nivel WHEN 'ALTA' THEN 0 ELSE 1 END, fecha NULLS LAST
+            LIMIT 50`,
+          [lote],
+        ),
+        this.db.query(
+          `SELECT p.id, p.titulo, p.fecha::text AS fecha, to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio,
+                  to_char(p.hora_fin, 'HH24:MI') AS hora_fin, tt.nombre_tarea AS tipo, tt.color,
+                  l.nombre_lote AS lote, p.prioridad,
+                  (SELECT count(*)::int FROM tareas t WHERE t.planificacion_id = p.id AND t.estado <> 'CANCELADA') AS asignados,
+                  (SELECT count(*)::int FROM tareas t WHERE t.planificacion_id = p.id AND t.estado = 'FINALIZADA') AS finalizadas
+             FROM planificaciones p
+             JOIN tipos_tarea tt ON tt.id = p.tipo_tarea_id
+             JOIN lotes l ON l.id = p.lote_id
+            WHERE p.estado = 'ACTIVA' AND p.fecha <= current_date + 1 AND ${filtroP}
+              AND coalesce(p.fecha_fin, p.fecha) >= current_date
+            ORDER BY p.fecha, CASE p.prioridad WHEN 'ALTA' THEN 0 WHEN 'MEDIA' THEN 1 ELSE 2 END,
+                     p.hora_inicio NULLS FIRST LIMIT 20`,
+          [lote, tipo],
+        ),
+        this.db.query(
+          `SELECT e.lote_id AS id, e.nombre_lote, e.etapa, e.edad_meses, e.cantidad_arboles,
+                  (SELECT max(t.fecha_fin)::text FROM tareas t
+                    WHERE t.lote_id = e.lote_id AND t.estado = 'FINALIZADA') AS ultima_actividad,
+                  (SELECT count(*)::int FROM tareas t WHERE t.lote_id = e.lote_id
+                      AND t.estado IN ('PENDIENTE', 'EN_PROCESO') AND t.fecha_fin < current_date) AS vencidas,
+                  (SELECT count(*)::int FROM planificaciones p WHERE p.lote_id = e.lote_id AND p.estado = 'ACTIVA'
+                      AND p.fecha BETWEEN current_date AND current_date + 7) AS proximas
+             FROM v_lotes_edad e
+            WHERE $1::int IS NULL OR e.lote_id = $1
+            ORDER BY e.nombre_lote`,
+          [lote],
+        ),
+        this.db.query(
+          `SELECT d::date::text AS fecha,
+                  (SELECT count(*)::int FROM planificaciones p WHERE p.estado = 'ACTIVA' AND ${filtroP}
+                      AND p.fecha <= d::date AND coalesce(p.fecha_fin, p.fecha) >= d::date) AS actividades
+             FROM generate_series(current_date, current_date + 6, interval '1 day') AS d`,
+          [lote, tipo],
+        ),
+        // Sensores de Monitoreo ambiental fuera de rango (vacío si su módulo no tiene datos).
+        this.condiciones.alertas(),
+        // Avance por semana del periodo: tareas que vencían esa semana y cuántas se terminaron.
+        this.db.query(
+          `SELECT greatest(s::date, $3::date)::text AS semana,
+                  count(t.id) FILTER (WHERE t.estado <> 'CANCELADA')::int AS programadas,
+                  count(t.id) FILTER (WHERE t.estado = 'FINALIZADA')::int AS terminadas,
+                  count(t.id) FILTER (WHERE t.estado = 'FINALIZADA' AND ${terminadaATiempo('t')})::int AS a_tiempo
+             FROM generate_series(date_trunc('week', $3::date), $4::date, interval '1 week') AS s
+             LEFT JOIN tareas t ON coalesce(t.fecha_fin, t.fecha_inicio) >= greatest(s::date, $3::date)
+                               AND coalesce(t.fecha_fin, t.fecha_inicio) <= least(s::date + 6, $4::date)
+                               AND ${filtroT}
+            GROUP BY s ORDER BY s`,
+          [lote, tipo, desde, hasta],
+        ),
+        // Resultados devueltos por los estudiantes en el periodo, por estado de revisión.
+        this.db.query(
+          `SELECT rg.estado, count(*)::int AS n
+             FROM registros rg JOIN tareas t ON t.id = rg.tarea_id
+            WHERE ${filtroT}
+              AND coalesce(rg.fecha_1, (rg.fecha_registro AT TIME ZONE 'America/Guayaquil')::date)
+                  BETWEEN $3::date AND $4::date
+            GROUP BY rg.estado`,
+          [lote, tipo, desde, hasta],
+        ),
+      ]);
+    // Las de prioridad alta primero; dentro de cada nivel, las ambientales (son de hoy) delante.
+    const alertas = [
+      ...(ambientales as { nivel: string; lote_id?: number }[]).filter((a) => !lote || a.lote_id === lote),
+      ...(alertasAgro as { nivel: string }[]),
+    ].sort((a, b) => (a.nivel === 'ALTA' ? 0 : 1) - (b.nivel === 'ALTA' ? 0 : 1));
+    const porEstado = Object.fromEntries((registros as { estado: string; n: number }[]).map((r) => [r.estado, r.n]));
+    return {
+      filtro: { desde, hasta, lote_id: lote, tipo_tarea_id: tipo },
+      indicadores,
+      alertas,
+      agenda,
+      lotes,
+      semana,
+      graficos: {
+        resumen: cumplimiento.resumen,
+        por_tipo: cumplimiento.por_tipo,
+        por_lote: cumplimiento.por_lote,
+        tendencia,
+        registros: {
+          por_revisar: porEstado.REGISTRADO ?? 0,
+          validados: porEstado.VALIDADO ?? 0,
+          anulados: porEstado.ANULADO ?? 0,
+        },
+      },
+    };
   }
 
   // ------------------------------------------------------------- catálogos
@@ -170,6 +248,7 @@ export class AgronomiaService {
   tiposTarea() {
     return this.db.query(
       `SELECT t.id, t.nombre_tarea AS nombre, t.descripcion, t.color, t.consume_insumos, t.app_registro,
+              coalesce((to_jsonb(t) ->> 'fotos_minimas')::int, 0) AS fotos_minimas, -- 0 si la base no tiene la v13
               ${camposDelTipo('t.id')} AS campos
          FROM tipos_tarea t WHERE t.estado = 'ACTIVO' ORDER BY t.nombre_tarea`,
     );

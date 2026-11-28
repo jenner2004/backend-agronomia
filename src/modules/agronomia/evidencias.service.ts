@@ -121,7 +121,7 @@ export class EvidenciasService {
 
   // ------------------------------------------------------------------ lectura
 
-  /** Fotos, mínimo y faltantes de varias tareas de Producción a la vez. */
+  /** Fotos, mínimo y faltantes de varias tareas a la vez (en Sanidad, las de sus eventos). */
   async deTareas(
     ids: number[],
     m: Db = this.db,
@@ -132,20 +132,33 @@ export class EvidenciasService {
       ids.forEach((id) => mapa.set(id, { ...SIN_EVIDENCIA, fotos: [] }));
       return mapa;
     }
-    const minimos: { id: number; minimo: number }[] = await m.query(
-      `SELECT t.id, CASE WHEN tt.app_registro = 'PRODUCCION' THEN tt.fotos_minimas ELSE 0 END AS minimo
+    const sql = await this.conteoSql(m);
+    const minimos: { id: number; minimo: number; tiene: number }[] = await m.query(
+      `SELECT t.id, ${sql.minimo} AS minimo, ${sql.tiene} AS tiene
          FROM tareas t JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id WHERE t.id = ANY($1)`,
       [ids],
     );
-    const fotos: Omit<Foto, 'url' | 'url_miniatura'>[] = await m.query(
-      `${SELECT_FOTO} WHERE f.tarea_id = ANY($1) ORDER BY f.tarea_id, f.subida_en, f.id`,
+    type FilaFoto = Omit<Foto, 'url' | 'url_miniatura'> & { de_tarea: number };
+    const fotos: FilaFoto[] = await m.query(
+      `SELECT x.*, x.tarea_id AS de_tarea FROM (${SELECT_FOTO} WHERE f.tarea_id = ANY($1)) x
+       ${sql.eventos
+         ? `UNION ALL
+            SELECT x.id, x.uuid, x.tarea_id, x.registro_id, x.codigo_planta, x.afectacion_evento_id, x.usuario_id,
+                   x.ancho, x.alto, x.tamano_bytes, x.tomada_en, x.subida_en, x.oculta, x.motivo_ocultar,
+                   (x.cuenta AND a.estado::text <> 'ANULADO') AS cuenta, a.tarea_id AS de_tarea
+              FROM (${SELECT_FOTO}) x JOIN fito_afectaciones a ON a.id = x.afectacion_evento_id
+             WHERE a.tarea_id = ANY($1)`
+         : ''}
+       ORDER BY de_tarea, subida_en, id`,
       [ids],
     );
-    for (const { id, minimo } of minimos) {
-      const propias = fotos.filter((f) => f.tarea_id === id).map(conUrl);
-      const visibles = propias.filter((f) => f.cuenta).length;
+    for (const { id, minimo, tiene } of minimos) {
+      const propias = fotos
+        .filter((f) => f.de_tarea === id)
+        .map(({ de_tarea: _, ...f }) => conUrl(f));
+      const visibles = Number(tiene);
       mapa.set(id, {
-        fotos_minimas: minimo,
+        fotos_minimas: Number(minimo),
         fotos_visibles: visibles,
         fotos_faltantes: Math.max(minimo - visibles, 0),
         fotos: propias,
@@ -197,9 +210,9 @@ export class EvidenciasService {
     tareaId: number,
   ): Promise<{ minimo: number; tiene: number } | null> {
     if (!(await this.disponible(m))) return null;
+    const sql = await this.conteoSql(m);
     const [fila] = await m.query(
-      `SELECT CASE WHEN tt.app_registro = 'PRODUCCION' THEN tt.fotos_minimas ELSE 0 END AS minimo,
-              fotos_visibles_tarea(t.id) AS tiene
+      `SELECT ${sql.minimo} AS minimo, ${sql.tiene} AS tiene
          FROM tareas t JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id WHERE t.id = $1`,
       [tareaId],
     );
@@ -287,6 +300,41 @@ export class EvidenciasService {
     }
   }
 
+  /**
+   * ¿Se pueden contar las fotos de Sanidad por tarea? Hace falta su tabla de
+   * eventos con tarea_id (contrato v10). Sin ella, sus tareas no exigen fotos.
+   */
+  private async conEventos(m: Db = this.db): Promise<boolean> {
+    const [{ ok }] = await m.query(
+      `SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = 'public' AND table_name = 'fito_afectaciones'
+                         AND column_name = 'tarea_id') AS ok`,
+    );
+    return ok as boolean;
+  }
+
+  /**
+   * Mínimo y fotos que cuentan de la tarea `t` con tipo `tt` (expresiones SQL).
+   * Producción: las fotos colgadas de la tarea. Sanidad: además, las de los
+   * eventos que su app registró para esa tarea (fito_afectaciones.tarea_id), sin
+   * contar las ocultas ni las de eventos anulados.
+   */
+  private async conteoSql(m: Db) {
+    const eventos = await this.conEventos(m);
+    return {
+      minimo: eventos
+        ? `tt.fotos_minimas`
+        : `CASE WHEN tt.app_registro = 'PRODUCCION' THEN tt.fotos_minimas ELSE 0 END`,
+      tiene: eventos
+        ? `CASE WHEN tt.app_registro = 'PRODUCCION' THEN fotos_visibles_tarea(t.id)
+                ELSE fotos_visibles_tarea(t.id) + (SELECT count(*)::int FROM evidencias_foto f
+                        JOIN fito_afectaciones a ON a.id = f.afectacion_evento_id
+                       WHERE a.tarea_id = t.id AND NOT f.oculta AND a.estado::text <> 'ANULADO') END`
+        : `fotos_visibles_tarea(t.id)`,
+      eventos,
+    };
+  }
+
   // ------------------------------------------------------------------ escritura
 
   /**
@@ -309,9 +357,13 @@ export class EvidenciasService {
       dto.tarea_id != null ||
       dto.registro_id != null ||
       dto.registro_uuid != null;
-    if (deProduccion === (dto.afectacion_evento_id != null)) {
+    const deSanidad = dto.afectacion_evento_id != null || dto.afectacion_evento_uuid != null;
+    if (dto.afectacion_evento_id != null && dto.afectacion_evento_uuid != null) {
+      throw new BadRequestException('Envíe afectacion_evento_id o afectacion_evento_uuid, no los dos');
+    }
+    if (deProduccion === deSanidad) {
       throw new BadRequestException(
-        'Indique la tarea (tarea_id, registro_id o registro_uuid) o el evento de Sanidad (afectacion_evento_id), no ambos',
+        'Indique la tarea (tarea_id, registro_id o registro_uuid) o el evento de Sanidad (afectacion_evento_id o afectacion_evento_uuid), no ambos',
       );
     }
     if (dto.registro_id != null && dto.registro_uuid != null) {
@@ -510,21 +562,29 @@ export class EvidenciasService {
           ? `Foto ocultada. Motivo: ${dto.motivo!.trim()}`
           : 'Foto visible de nuevo',
       });
-      if (dto.oculta && f.tarea_id) {
+      // Tarea afectada: la de la foto o, en Sanidad, la del evento.
+      let tareaId: number | null = f.tarea_id;
+      if (!tareaId && f.afectacion_evento_id && (await this.conEventos(m))) {
+        const [ev] = await m.query(`SELECT tarea_id FROM fito_afectaciones WHERE id = $1`, [
+          f.afectacion_evento_id,
+        ]);
+        tareaId = ev?.tarea_id ?? null;
+      }
+      if (dto.oculta && tareaId) {
         const [t] = await m.query(
           `SELECT estado::text AS estado FROM tareas WHERE id = $1 FOR UPDATE`,
-          [f.tarea_id],
+          [tareaId],
         );
-        const c = await this.cuentaTarea(m, f.tarea_id);
+        const c = await this.cuentaTarea(m, tareaId);
         if (t?.estado === 'FINALIZADA' && c && c.tiene < c.minimo) {
           await m.query(
             `UPDATE tareas SET estado = 'EN_PROCESO' WHERE id = $1`,
-            [f.tarea_id],
+            [tareaId],
           );
           await auditar(m, actor, {
             tabla: 'tareas',
             accion: 'UPDATE',
-            registroId: f.tarea_id,
+            registroId: tareaId,
             descripcion: `Estado de la tarea: FINALIZADA → EN_PROCESO (foto ${id} ocultada, faltan fotos de evidencia)`,
           });
         }
@@ -550,17 +610,27 @@ export class EvidenciasService {
 
   /** Comprueba tarea, registro o evento y que sean del usuario. */
   private async resolverDestino(actor: UsuarioSesion, dto: SubirEvidenciaDto) {
-    if (dto.afectacion_evento_id != null) {
-      const [{ hay }] = await this.db.query(
-        `SELECT to_regclass('public.fito_afectaciones') IS NOT NULL AS hay`,
+    if (dto.afectacion_evento_id != null || dto.afectacion_evento_uuid != null) {
+      const [{ hay, con_uuid }] = await this.db.query(
+        `SELECT to_regclass('public.fito_afectaciones') IS NOT NULL AS hay,
+                EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
+                          AND table_name = 'fito_afectaciones' AND column_name = 'uuid') AS con_uuid`,
       );
       if (!hay)
         throw new NotFoundException(
           'El módulo de Sanidad aún no tiene su tabla de eventos',
         );
+      // El uuid del evento solo sirve si Sanidad agregó la columna fito_afectaciones.uuid.
+      if (dto.afectacion_evento_uuid != null && !con_uuid) {
+        throw new BadRequestException(
+          'Esta base aún no tiene fito_afectaciones.uuid: envíe afectacion_evento_id',
+        );
+      }
       const [ev] = await this.db.query(
-        `SELECT registrado_por, estado::text AS estado FROM fito_afectaciones WHERE id = $1`,
-        [dto.afectacion_evento_id],
+        dto.afectacion_evento_id != null
+          ? `SELECT id, registrado_por, estado::text AS estado FROM fito_afectaciones WHERE id = $1`
+          : `SELECT id, registrado_por, estado::text AS estado FROM fito_afectaciones WHERE uuid::text = lower($1)`,
+        [dto.afectacion_evento_id ?? dto.afectacion_evento_uuid],
       );
       if (!ev)
         throw new NotFoundException('El evento de Sanidad no existe todavía');
@@ -573,7 +643,7 @@ export class EvidenciasService {
       return {
         tareaId: null,
         registroId: null,
-        eventoId: dto.afectacion_evento_id,
+        eventoId: ev.id as number,
       };
     }
 

@@ -1,6 +1,7 @@
 import {
   CanActivate,
   ExecutionContext,
+  ForbiddenException,
   Injectable,
   ServiceUnavailableException,
   UnauthorizedException,
@@ -83,6 +84,11 @@ export class SesionGuard implements CanActivate {
       debeCambiarClave: !!perfil.debe_cambiar_clave,
       permisos: perfil.permisos ?? [],
     };
+    // Con la contraseña temporal (la cédula) solo se puede terminar el primer
+    // ingreso en backend-login; las API de este módulo quedan cerradas hasta entonces.
+    if (usuario.debeCambiarClave) {
+      throw new ForbiddenException('Debes cambiar tu contraseña temporal antes de usar el sistema');
+    }
     request.user = usuario;
     return true;
   }

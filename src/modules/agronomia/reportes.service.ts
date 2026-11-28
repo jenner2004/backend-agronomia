@@ -1,8 +1,8 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
-import { FiltroReporteDto } from './dto/agronomia.dto';
-import { diaFinalizacion, edadMesesSql, esAdmin, validarRango } from './comun';
+import { FiltroHistorialDto, FiltroReporteDto } from './dto/agronomia.dto';
+import { diaFinalizacion, edadMesesSql, esAdmin, escaparLike, validarRango } from './comun';
 import { SanidadService } from './sanidad.service';
 import { CondicionesService } from './condiciones.service';
 
@@ -27,10 +27,11 @@ const SITUACION = `
        WHEN t.fecha_fin < ${HOY} THEN 'VENCIDA'
        ELSE 'EN_CURSO' END`;
 
-/** Filtro de tareas `t` por periodo ($1, $2), lote ($3) y curso ($4). */
+/** Filtro de tareas `t` por periodo ($1, $2), lote ($3), curso ($4) y tipo de actividad ($5). */
 const FILTRO_TAREAS = `
   ${FECHA_TAREA} BETWEEN $1::date AND $2::date
   AND ($3::int IS NULL OR t.lote_id = $3)
+  AND ($5::int IS NULL OR t.tipo_tarea_id = $5)
   AND ($4::int IS NULL OR EXISTS (SELECT 1 FROM curso_estudiantes ce
                                    WHERE ce.curso_id = $4 AND ce.estudiante_id = t.usuario_id))`;
 
@@ -124,7 +125,7 @@ export class ReportesService {
         throw new ForbiddenException('Solo puedes ver los reportes de tus propios cursos');
       }
     }
-    return [f.desde, f.hasta, f.lote_id ?? null, f.curso_id ?? null];
+    return [f.desde, f.hasta, f.lote_id ?? null, f.curso_id ?? null, f.tipo_tarea_id ?? null];
   }
 
   // -------------------------------------------------- 1. cumplimiento
@@ -153,8 +154,9 @@ export class ReportesService {
           `SELECT count(*)::int AS sin_asignar FROM planificaciones p
             WHERE p.estado = 'ACTIVA' AND p.fecha BETWEEN $1::date AND $2::date
               AND ($3::int IS NULL OR p.lote_id = $3)
+              AND ($4::int IS NULL OR p.tipo_tarea_id = $4)
               AND NOT EXISTS (SELECT 1 FROM tareas t WHERE t.planificacion_id = p.id AND t.estado <> 'CANCELADA')`,
-          params.slice(0, 3),
+          [...params.slice(0, 3), params[4]],
         );
     const orden = { ALTA: 0, MEDIA: 1, BAJA: 2 } as Record<string, number>;
     return {
@@ -262,8 +264,9 @@ export class ReportesService {
            JOIN tipos_tarea tt ON tt.id = p.tipo_tarea_id
            LEFT JOIN recomendaciones r ON r.id = p.recomendacion_id
           WHERE p.lote_id = $3 AND p.fecha BETWEEN $1::date AND $2::date
+            AND ($4::int IS NULL OR p.tipo_tarea_id = $4)
           ORDER BY p.fecha, p.hora_inicio NULLS FIRST, p.id`,
-        params.slice(0, 3),
+        [...params.slice(0, 3), params[4]],
       ),
       // Tareas antiguas, anteriores al calendario (sin planificación).
       this.db.query(
@@ -290,6 +293,50 @@ export class ReportesService {
     return { lote, resumen: contar(resumen), actividades, tareas_sueltas: sueltas, sanidad, ambiente };
   }
 
+  // -------------------------------------------------- 3b. historial (HU02)
+
+  /**
+   * Historial de actividades: una fila por tarea (actividad y estudiante) con el
+   * tipo, la fecha, el responsable, su situación y el registro que devolvió
+   * (uno por planta desde la v11). Filtra por periodo, lote, tipo, curso y texto
+   * (título, lote, tipo, estudiante, planta u observación).
+   */
+  async historial(actor: UsuarioSesion, f: FiltroHistorialDto) {
+    const params = await this.validar(actor, f);
+    const texto = f.busqueda ? `%${escaparLike(f.busqueda)}%` : null;
+    const filas: Record<string, unknown>[] = await this.db.query(
+      `SELECT t.id AS tarea_id, t.planificacion_id, coalesce(p.titulo, tt.nombre_tarea) AS actividad,
+              tt.nombre_tarea AS tipo, tt.color, tt.app_registro, t.lote_id, l.nombre_lote AS lote,
+              t.fecha_inicio::text AS fecha_inicio, ${FECHA_TAREA}::text AS fecha,
+              ${diaFinalizacion()}::text AS finalizada, t.estado, ${SITUACION} AS situacion,
+              coalesce(p.prioridad::text, 'MEDIA') AS prioridad,
+              u.id AS estudiante_id, trim(u.nombres || ' ' || u.apellidos) AS responsable,
+              coalesce(p.observacion, t.observacion) AS observacion,
+              coalesce((SELECT json_agg(json_build_object(
+                          'id', rg.id, 'planta', pl.codigo_planta, 'estado', rg.estado,
+                          'fecha', coalesce(rg.fecha_1, (rg.fecha_registro AT TIME ZONE 'America/Guayaquil')::date)::text,
+                          'descripcion', rg.descripcion, 'motivo_anulacion', rg.motivo_anulacion)
+                          ORDER BY pl.codigo_planta NULLS FIRST, rg.id)
+                          FROM registros rg LEFT JOIN plantas pl ON pl.id = rg.planta_id
+                         WHERE rg.tarea_id = t.id), '[]') AS registros
+         FROM tareas t
+         JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id
+         JOIN lotes l ON l.id = t.lote_id
+         JOIN usuarios u ON u.id = t.usuario_id
+         LEFT JOIN planificaciones p ON p.id = t.planificacion_id
+        WHERE ${FILTRO_TAREAS}
+          AND ($6::text IS NULL OR concat_ws(' ', p.titulo, tt.nombre_tarea, l.nombre_lote, l.codigo_lote,
+                 u.nombres, u.apellidos, p.observacion, t.observacion) ILIKE $6
+               OR EXISTS (SELECT 1 FROM registros rg JOIN plantas pl ON pl.id = rg.planta_id
+                           WHERE rg.tarea_id = t.id AND pl.codigo_planta ILIKE $6))
+        ORDER BY ${FECHA_TAREA} DESC, t.id DESC
+        LIMIT 501`,
+      [...params, texto],
+    );
+    const limitado = filas.length > 500;
+    return { limitado, filas: filas.slice(0, 500) };
+  }
+
   // -------------------------------------------------- 4. estudiantes
 
   /**
@@ -306,9 +353,9 @@ export class ReportesService {
            SELECT u.id FROM usuarios u
             WHERE CASE WHEN $4::int IS NOT NULL
                          THEN EXISTS (SELECT 1 FROM curso_estudiantes ce WHERE ce.curso_id = $4 AND ce.estudiante_id = u.id)
-                       WHEN $5 THEN EXISTS (SELECT 1 FROM tareas t WHERE t.usuario_id = u.id AND ${FILTRO_TAREAS})
+                       WHEN $6 THEN EXISTS (SELECT 1 FROM tareas t WHERE t.usuario_id = u.id AND ${FILTRO_TAREAS})
                        ELSE EXISTS (SELECT 1 FROM curso_estudiantes ce JOIN cursos c ON c.id = ce.curso_id
-                                     WHERE c.docente_id = $6 AND ce.estudiante_id = u.id) END
+                                     WHERE c.docente_id = $7 AND ce.estudiante_id = u.id) END
          )
          SELECT u.id, u.nombres, u.apellidos, u.cedula, ca.nombre AS carrera, s.situacion, coalesce(s.n, 0)::int AS n, s.validada
            FROM alcance a
