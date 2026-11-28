@@ -69,9 +69,9 @@ export class ConfiguracionService {
       if (!actual) throw new NotFoundException('Tipo de actividad no encontrado');
       if (dto.nombre !== actual.nombre_tarea) {
         // Los scripts y las apps de Producción y Sanidad ubican estos tipos por su nombre.
-        if (actual.campos > 0) {
+        if (actual.campos > 0 || actual.app_registro === 'SANIDAD') {
           throw new BadRequestException(
-            'Este tipo tiene campos acordados con Producción o Sanidad: no se le puede cambiar el nombre',
+            'Este tipo tiene campos acordados con Producción o lo usa la app de Sanidad: no se le puede cambiar el nombre',
           );
         }
         await this.nombreLibre(m, dto.nombre, id);
