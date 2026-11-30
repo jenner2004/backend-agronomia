@@ -14,6 +14,7 @@ import {
   EvidenciasController,
   TiposTareaController,
   SensoresController,
+  SeguimientoController,
 } from './agronomia.controller';
 import { AgronomiaService } from './agronomia.service';
 import { LotesService } from './lotes.service';
@@ -50,6 +51,7 @@ import { ConfiguracionService } from './configuracion.service';
     EvidenciasController,
     TiposTareaController,
     SensoresController,
+    SeguimientoController,
   ],
   providers: [
     AgronomiaService,

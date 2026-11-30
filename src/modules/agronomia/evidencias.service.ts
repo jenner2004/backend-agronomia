@@ -24,6 +24,12 @@ import {
 
 /** Máximo de fotos visibles por tarea o por evento (lo exige también el trigger de la base). */
 export const MAX_FOTOS = 5;
+/**
+ * v14 (acuerdo con Jordan, 30/11): si la actividad de Producción marcó plantas,
+ * cada foto va con el registro de su planta y el máximo es este por planta, sin
+ * tope por tarea. El mínimo sigue siendo por tarea.
+ */
+export const MAX_FOTOS_PLANTA = 2;
 const MAX_BYTES = 5 * 1024 * 1024;
 const LADO_MAYOR = 1600;
 const LADO_MINIATURA = 320;
@@ -60,6 +66,12 @@ export interface EvidenciaTarea {
   fotos_minimas: number;
   fotos_visibles: number;
   fotos_faltantes: number;
+  /** v14: la actividad marcó plantas; cada foto va con su registro y el máximo es por planta. */
+  fotos_por_planta: boolean;
+  /** Máximo de la tarea (5), o null si es por planta. */
+  fotos_maximas: number | null;
+  /** Máximo por planta (2) si fotos_por_planta; si no, null. */
+  fotos_maximas_planta: number | null;
   fotos: Foto[];
 }
 
@@ -67,8 +79,17 @@ const SIN_EVIDENCIA: EvidenciaTarea = {
   fotos_minimas: 0,
   fotos_visibles: 0,
   fotos_faltantes: 0,
+  fotos_por_planta: false,
+  fotos_maximas: MAX_FOTOS,
+  fotos_maximas_planta: null,
   fotos: [],
 };
+
+const maximos = (porPlanta: boolean) => ({
+  fotos_por_planta: porPlanta,
+  fotos_maximas: porPlanta ? null : MAX_FOTOS,
+  fotos_maximas_planta: porPlanta ? MAX_FOTOS_PLANTA : null,
+});
 
 const SELECT_FOTO = `
   SELECT f.id, f.uuid, f.tarea_id, f.registro_id, pl.codigo_planta, f.afectacion_evento_id, f.usuario_id,
@@ -133,8 +154,8 @@ export class EvidenciasService {
       return mapa;
     }
     const sql = await this.conteoSql(m);
-    const minimos: { id: number; minimo: number; tiene: number }[] = await m.query(
-      `SELECT t.id, ${sql.minimo} AS minimo, ${sql.tiene} AS tiene
+    const minimos: { id: number; minimo: number; tiene: number; por_planta: boolean }[] = await m.query(
+      `SELECT t.id, ${sql.minimo} AS minimo, ${sql.tiene} AS tiene, ${sql.porPlanta} AS por_planta
          FROM tareas t JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id WHERE t.id = ANY($1)`,
       [ids],
     );
@@ -152,7 +173,7 @@ export class EvidenciasService {
        ORDER BY de_tarea, subida_en, id`,
       [ids],
     );
-    for (const { id, minimo, tiene } of minimos) {
+    for (const { id, minimo, tiene, por_planta } of minimos) {
       const propias = fotos
         .filter((f) => f.de_tarea === id)
         .map(({ de_tarea: _, ...f }) => conUrl(f));
@@ -161,21 +182,33 @@ export class EvidenciasService {
         fotos_minimas: Number(minimo),
         fotos_visibles: visibles,
         fotos_faltantes: Math.max(minimo - visibles, 0),
+        ...maximos(por_planta),
         fotos: propias,
       });
     }
     return mapa;
   }
 
-  /** Agrega fotos_minimas, fotos_visibles, fotos_faltantes y fotos a cada tarea. */
-  async adjuntarATareas<T extends { id: number }>(
+  /**
+   * Agrega fotos_minimas, fotos_visibles, fotos_faltantes, los máximos y fotos a
+   * cada tarea; si la tarea trae registros[], a cada uno le pone `fotos` (las que
+   * cuentan de esa planta), para que la app marque cuáles no tienen.
+   */
+  async adjuntarATareas<T extends { id: number; registros?: unknown }>(
     tareas: T[],
   ): Promise<(T & EvidenciaTarea)[]> {
     const mapa = await this.deTareas(tareas.map((t) => t.id));
-    return tareas.map((t) => ({
-      ...t,
-      ...(mapa.get(t.id) ?? { ...SIN_EVIDENCIA, fotos: [] }),
-    }));
+    return tareas.map((t) => {
+      const e = mapa.get(t.id) ?? { ...SIN_EVIDENCIA, fotos: [] };
+      const porRegistro = new Map<number, number>();
+      for (const f of e.fotos)
+        if (f.cuenta && f.registro_id != null)
+          porRegistro.set(f.registro_id, (porRegistro.get(f.registro_id) ?? 0) + 1);
+      const registros = Array.isArray(t.registros)
+        ? (t.registros as { id: number }[]).map((r) => ({ ...r, fotos: porRegistro.get(r.id) ?? 0 }))
+        : t.registros;
+      return { ...t, ...e, ...(registros !== undefined ? { registros } : {}) };
+    });
   }
 
   /** Fotos de varios eventos de Sanidad (vacío si la base no tiene la v13). */
@@ -204,32 +237,48 @@ export class EvidenciasService {
     return filas.map((f) => f.tarea_id);
   }
 
-  /** Mínimo y fotos que cuentan de una tarea (para finalizarla). */
+  /** Mínimo y fotos que cuentan de una tarea (para finalizarla), y si se cuentan por planta. */
   async cuentaTarea(
     m: Db,
     tareaId: number,
-  ): Promise<{ minimo: number; tiene: number } | null> {
+  ): Promise<{ minimo: number; tiene: number; porPlanta: boolean } | null> {
     if (!(await this.disponible(m))) return null;
     const sql = await this.conteoSql(m);
     const [fila] = await m.query(
-      `SELECT ${sql.minimo} AS minimo, ${sql.tiene} AS tiene
+      `SELECT ${sql.minimo} AS minimo, ${sql.tiene} AS tiene, ${sql.porPlanta} AS por_planta
          FROM tareas t JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id WHERE t.id = $1`,
       [tareaId],
     );
     return fila
-      ? { minimo: Number(fila.minimo), tiene: Number(fila.tiene) }
+      ? { minimo: Number(fila.minimo), tiene: Number(fila.tiene), porPlanta: !!fila.por_planta }
       : null;
   }
 
-  /** Lanza el 422 acordado con Producción si a la tarea le faltan fotos. */
+  /**
+   * Lanza el 422 acordado con Producción si a la tarea le faltan fotos. El mínimo
+   * es por tarea; si la actividad marcó plantas, el 422 trae también las plantas
+   * registradas que aún no tienen foto (plantas_sin_foto), solo como guía.
+   */
   async exigirMinimo(m: Db, tareaId: number) {
     const c = await this.cuentaTarea(m, tareaId);
     if (c && c.tiene < c.minimo) {
+      const sinFoto: { planta_id: number; codigo_planta: string; registro_id: number }[] = c.porPlanta
+        ? await m.query(
+            `SELECT rg.planta_id, pl.codigo_planta, rg.id AS registro_id
+               FROM registros rg JOIN plantas pl ON pl.id = rg.planta_id
+              WHERE rg.tarea_id = $1 AND rg.estado::text <> 'ANULADO'
+                AND NOT EXISTS (SELECT 1 FROM evidencias_foto f WHERE f.registro_id = rg.id AND NOT f.oculta)
+              ORDER BY pl.fila NULLS LAST, pl.columna, pl.codigo_planta`,
+            [tareaId],
+          )
+        : [];
       throw new UnprocessableEntityException({
         message: 'Faltan fotos de evidencia',
         tarea_id: tareaId,
         tiene: c.tiene,
         minimo: c.minimo,
+        fotos_por_planta: c.porPlanta,
+        ...(c.porPlanta ? { plantas_sin_foto: sinFoto } : {}),
       });
     }
   }
@@ -321,7 +370,12 @@ export class EvidenciasService {
    */
   private async conteoSql(m: Db) {
     const eventos = await this.conEventos(m);
+    const [{ v14 }] = await m.query(
+      `SELECT to_regprocedure('public.fotos_por_planta_tarea(integer)') IS NOT NULL AS v14`,
+    );
     return {
+      // v14: sin la función en la base, todo sigue con el máximo por tarea.
+      porPlanta: v14 ? `fotos_por_planta_tarea(t.id)` : `false`,
       minimo: eventos
         ? `tt.fotos_minimas`
         : `CASE WHEN tt.app_registro = 'PRODUCCION' THEN tt.fotos_minimas ELSE 0 END`,
@@ -457,10 +511,8 @@ export class EvidenciasService {
       }
       if (code === '23514') {
         const msg = err.driverError?.message ?? '';
-        if (msg.includes('máximo'))
-          throw new UnprocessableEntityException(
-            `Ya hay ${MAX_FOTOS} fotos visibles (máximo)`,
-          );
+        if (msg.includes('máximo')) throw new UnprocessableEntityException(msg);
+        if (msg.includes('marcó plantas')) throw new BadRequestException(msg);
         throw new ConflictException(
           msg || 'La foto no cumple las reglas de la base',
         );
@@ -548,8 +600,9 @@ export class EvidenciasService {
           (e as { driverError?: { code?: string } }).driverError?.code ===
           '23514'
         ) {
+          const msg = (e as { driverError?: { message?: string } }).driverError?.message;
           throw new UnprocessableEntityException(
-            `Ya hay ${MAX_FOTOS} fotos visibles (máximo): oculte otra primero`,
+            `${msg ?? 'Ya hay demasiadas fotos visibles (máximo)'}: oculte otra primero`,
           );
         }
         throw e;
@@ -649,11 +702,12 @@ export class EvidenciasService {
 
     let tareaId = dto.tarea_id ?? null;
     let registroId: number | null = null;
+    let plantaId: number | null = null;
     if (dto.registro_id != null || dto.registro_uuid != null) {
       const [rg] = await this.db.query(
         dto.registro_id != null
-          ? `SELECT id, tarea_id, estado::text AS estado FROM registros WHERE id = $1`
-          : `SELECT id, tarea_id, estado::text AS estado FROM registros WHERE uuid = $1`,
+          ? `SELECT id, tarea_id, planta_id, estado::text AS estado FROM registros WHERE id = $1`
+          : `SELECT id, tarea_id, planta_id, estado::text AS estado FROM registros WHERE uuid = $1`,
         [dto.registro_id ?? dto.registro_uuid],
       );
       if (!rg)
@@ -669,6 +723,7 @@ export class EvidenciasService {
       }
       tareaId = rg.tarea_id;
       registroId = rg.id;
+      plantaId = rg.planta_id;
     }
     const [t] = await this.db.query(
       `SELECT usuario_id, estado::text AS estado FROM tareas WHERE id = $1`,
@@ -680,7 +735,28 @@ export class EvidenciasService {
     if (t.estado === 'CANCELADA')
       throw new ConflictException('La tarea está cancelada');
     const c = await this.cuentaTarea(this.db, tareaId!);
-    if (c && c.tiene >= MAX_FOTOS)
+    if (c?.porPlanta) {
+      // v14: la actividad marcó plantas → la foto va con su registro, máximo 2 por planta.
+      if (registroId == null) {
+        throw new BadRequestException(
+          'La actividad marcó plantas: envíe la foto con el registro de su planta (registro_uuid o registro_id)',
+        );
+      }
+      const [{ n }] = await this.db.query(
+        `SELECT count(*)::int AS n FROM evidencias_foto f JOIN registros r ON r.id = f.registro_id
+          WHERE f.tarea_id = $1 AND NOT f.oculta AND r.estado::text <> 'ANULADO'
+            AND (r.id = $2 OR ($3::int IS NOT NULL AND r.planta_id = $3))`,
+        [tareaId, registroId, plantaId],
+      );
+      if (n >= MAX_FOTOS_PLANTA)
+        throw new UnprocessableEntityException({
+          message: `Esa planta ya tiene ${MAX_FOTOS_PLANTA} fotos visibles (máximo por planta)`,
+          registro_id: registroId,
+          planta_id: plantaId,
+          tiene: n,
+          maximo: MAX_FOTOS_PLANTA,
+        });
+    } else if (c && c.tiene >= MAX_FOTOS)
       throw new UnprocessableEntityException(
         `La tarea ya tiene ${MAX_FOTOS} fotos visibles (máximo)`,
       );

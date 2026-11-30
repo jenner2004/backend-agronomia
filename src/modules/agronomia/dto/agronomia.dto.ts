@@ -45,6 +45,8 @@ export const CATEGORIAS_INSUMO = [
   'HERRAMIENTA',
   'OTRO',
 ] as const;
+/** Unidades de medida de los insumos (lista cerrada para no tener «kg», «Kg» y «kilos» a la vez). */
+export const UNIDADES_INSUMO = ['kg', 'g', 'lb', 'qq', 'L', 'mL', 'gal', 'saco', 'funda', 'unidad'] as const;
 export const PRIORIDADES = ['ALTA', 'MEDIA', 'BAJA'] as const;
 export const ESTADOS_TAREA = ['PENDIENTE', 'EN_PROCESO', 'FINALIZADA'] as const;
 
@@ -83,6 +85,22 @@ export class FiltroHistorialDto extends FiltroReporteDto {
   @IsString()
   @MaxLength(100)
   busqueda?: string;
+}
+
+/**
+ * Seguimiento de tareas: las actividades asignadas y cómo va cada estudiante.
+ * `estado` ABIERTAS = las que tienen tareas sin terminar (también las vencidas de
+ * antes del periodo); `mias` = solo las que planificó el usuario.
+ */
+export class FiltroSeguimientoDto extends FiltroHistorialDto {
+  @IsOptional()
+  @IsIn(['ABIERTAS', 'TODAS'])
+  estado?: 'ABIERTAS' | 'TODAS';
+
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === 'true' || value === '1')
+  @IsBoolean()
+  mias?: boolean;
 }
 
 /**
@@ -220,10 +238,12 @@ export class ActualizarLoteDto extends CrearLoteDto {
 export const ESTADOS_PLANTA = ['ACTIVA', 'EN_PRODUCCION', 'ENFERMA', 'INACTIVA'] as const;
 
 export class CrearTerrenoDto {
+  /** Vacío al crear = el siguiente libre (T001, T002…); vacío al editar = se conserva. */
   @Transform(limpiar)
+  @IsOptional()
   @IsString()
   @Length(1, 20, { message: 'El código debe tener entre 1 y 20 caracteres' })
-  codigo: string;
+  codigo?: string;
 
   @Transform(limpiar)
   @IsString()
@@ -576,10 +596,8 @@ export class CrearInsumoDto {
   @IsIn(CATEGORIAS_INSUMO, { message: 'Categoría inválida' })
   categoria: (typeof CATEGORIAS_INSUMO)[number];
 
-  @Transform(limpiar)
-  @IsString()
-  @Length(1, 20, { message: 'Indique la unidad (kg, L, unidad…)' })
-  unidad: string;
+  @IsIn(UNIDADES_INSUMO, { message: 'Unidad inválida: elija una de la lista' })
+  unidad: (typeof UNIDADES_INSUMO)[number];
 
   @Transform(vacioANulo)
   @IsOptional()
@@ -605,11 +623,9 @@ export class ActualizarInsumoDto {
   @IsIn(CATEGORIAS_INSUMO, { message: 'Categoría inválida' })
   categoria?: (typeof CATEGORIAS_INSUMO)[number];
 
-  @Transform(limpiar)
   @IsOptional()
-  @IsString()
-  @Length(1, 20)
-  unidad?: string;
+  @IsIn(UNIDADES_INSUMO, { message: 'Unidad inválida: elija una de la lista' })
+  unidad?: (typeof UNIDADES_INSUMO)[number];
 
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })

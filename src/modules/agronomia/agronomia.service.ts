@@ -12,6 +12,9 @@ import { CondicionesService } from './condiciones.service';
 import { EvidenciasService } from './evidencias.service';
 import { ReportesService } from './reportes.service';
 
+/** Fila de SELECT_TAREA (solo se tipan los campos que se usan aquí). */
+type TareaCompleta = { id: number; lote_id: number; usuario_id: number; registros: unknown[] } & Record<string, unknown>;
+
 /** Orden de avance de una tarea: no se puede retroceder. */
 const ORDEN_ESTADO: Record<string, number> = { PENDIENTE: 0, EN_PROCESO: 1, FINALIZADA: 2 };
 
@@ -281,7 +284,7 @@ export class AgronomiaService {
    * datos a devolver (con su etiqueta) y lo que ya se registró.
    */
   async misTareas(actor: UsuarioSesion) {
-    const tareas = await this.db.query(
+    const tareas: TareaCompleta[] = await this.db.query(
       `${SELECT_TAREA}
         WHERE t.usuario_id = $1 AND t.estado <> 'CANCELADA'
           AND (t.estado <> 'FINALIZADA' OR t.fecha_fin >= current_date - 7)
@@ -290,7 +293,32 @@ export class AgronomiaService {
       [actor.sub],
     );
     // Fotos de evidencia (v13): mínimo, cuántas cuentan y la lista de cada tarea.
-    return this.evidencias.adjuntarATareas(tareas);
+    return this.conMapa(await this.evidencias.adjuntarATareas(tareas));
+  }
+
+  /**
+   * Mapa del lote de cada tarea (v14, pedido de Producción): el rectángulo del
+   * lote y todas sus plantas con posición y estado, para que la app pinte las de
+   * la actividad (plantas[]) y deje opacas las demás. Va dentro de mis-tareas para
+   * que funcione sin conexión. null = lote sin cuadrícula (anterior a los terrenos).
+   */
+  private async conMapa<T extends { lote_id: number }>(tareas: T[]) {
+    const lotes = [...new Set(tareas.map((t) => t.lote_id))];
+    if (!lotes.length) return tareas.map((t) => ({ ...t, mapa: null }));
+    const filas: { id: number; mapa: unknown }[] = await this.db.query(
+      `SELECT l.id, json_build_object(
+                'fila_inicio', l.fila_inicio, 'fila_fin', l.fila_fin,
+                'col_inicio', l.col_inicio, 'col_fin', l.col_fin,
+                'plantas', coalesce((SELECT json_agg(json_build_object('id', pl.id, 'codigo_planta', pl.codigo_planta,
+                                       'fila', pl.fila, 'columna', pl.columna, 'estado_planta', pl.estado_planta)
+                                     ORDER BY pl.fila, pl.columna)
+                                      FROM plantas pl WHERE pl.lote_id = l.id AND pl.fila IS NOT NULL), '[]')) AS mapa
+         FROM lotes l
+        WHERE l.id = ANY($1) AND l.fila_inicio IS NOT NULL`,
+      [lotes],
+    );
+    const porLote = new Map(filas.map((f) => [f.id, f.mapa]));
+    return tareas.map((t) => ({ ...t, mapa: porLote.get(t.lote_id) ?? null }));
   }
 
   /**
@@ -299,13 +327,13 @@ export class AgronomiaService {
    * Solo la ve su estudiante o quien gestiona actividades.
    */
   async tarea(actor: UsuarioSesion, id: number) {
-    const [tarea] = await this.db.query(`${SELECT_TAREA} WHERE t.id = $1`, [id]);
+    const [tarea]: TareaCompleta[] = await this.db.query(`${SELECT_TAREA} WHERE t.id = $1`, [id]);
     if (!tarea) throw new NotFoundException('Tarea no encontrada');
     if (tarea.usuario_id !== actor.sub && !actor.permisos.includes('AGRO_ACTIVIDADES')) {
       throw new ForbiddenException('Esta tarea no está asignada a ti');
     }
-    const [conFotos] = await this.evidencias.adjuntarATareas([tarea]);
-    return conFotos;
+    const [completa] = await this.conMapa(await this.evidencias.adjuntarATareas([tarea]));
+    return completa;
   }
 
   /** La tarea si es del usuario o si este puede gestionar actividades. */

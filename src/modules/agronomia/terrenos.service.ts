@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
 import { CrearTerrenoDto, RepartirTerrenoDto } from './dto/agronomia.dto';
 import { auditar, hoy } from './comun';
@@ -84,8 +84,22 @@ export class TerrenosService {
     return { terreno, lotes, plantas };
   }
 
+  /** El siguiente código libre «T» + número de 3 cifras (cuenta también los retirados). */
+  async siguienteCodigo(m: EntityManager = this.db.manager) {
+    const [{ codigo }] = await m.query(
+      `SELECT 'T' || lpad((coalesce(max(substring(codigo FROM '^[Tt]([0-9]{1,6})$')::int), 0) + 1)::text, 3, '0') AS codigo
+         FROM terrenos`,
+    );
+    return { codigo: codigo as string };
+  }
+
   async crear(actor: UsuarioSesion, dto: CrearTerrenoDto) {
     const id = await this.db.transaction(async (m) => {
+      if (!dto.codigo) {
+        // Dos altas a la vez no deben sacar el mismo número.
+        await m.query(`SELECT pg_advisory_xact_lock(hashtext('terrenos.codigo'))`);
+        dto.codigo = (await this.siguienteCodigo(m)).codigo;
+      }
       const [{ id }] = await m.query(
         `INSERT INTO terrenos (codigo, nombre, ubicacion, columnas, filas, distancia_plantas_m, distancia_filas_m, observacion)
          VALUES ($1, $2, $3, $4, $5, coalesce($6, 5), coalesce($7, 5), $8) RETURNING id`,
@@ -106,6 +120,15 @@ export class TerrenosService {
     await this.db.transaction(async (m) => {
       const t = await bloquearTerreno(m, id);
       if (t.estado !== 'ACTIVO') throw new BadRequestException('El terreno está retirado');
+      dto.codigo = dto.codigo || t.codigo;
+      if (dto.codigo !== t.codigo) {
+        // Los códigos de sus lotes y plantas (T001-L1-F02C03) se hicieron con el código actual.
+        const [{ n }] = await m.query(`SELECT count(*)::int AS n FROM lotes WHERE terreno_id = $1`, [id]);
+        if (n)
+          throw new BadRequestException(
+            `No se puede cambiar el código: sus lotes y plantas ya lo llevan (${t.codigo}-L1…)`,
+          );
+      }
       const [fuera] = await m.query(
         `SELECT count(*)::int AS n FROM lotes WHERE terreno_id = $1 AND estado = 'ACTIVO'
             AND (fila_fin > $2 OR col_fin > $3)`,

@@ -46,6 +46,7 @@ import {
   FiltroAfectacionesDto,
   FiltroEvidenciasDto,
   FiltroHistorialDto,
+  FiltroSeguimientoDto,
   FiltroPanelDto,
   FiltroReporteDto,
   FiltroResultadosDto,
@@ -205,6 +206,12 @@ export class TerrenosController {
   @Get()
   listar(@Query('retirados', new DefaultValuePipe(false), ParseBoolPipe) retirados: boolean) {
     return this.servicio.listar(retirados);
+  }
+
+  /** Código que se propone para un terreno nuevo (se puede cambiar). */
+  @Get('siguiente-codigo')
+  siguienteCodigo() {
+    return this.servicio.siguienteCodigo();
   }
 
   @RequierePermisos('AGRO_LOTES', 'AGRO_CONSULTAR')
@@ -433,6 +440,19 @@ export class CursosController {
     @Body() dto: EstudiantesCursoDto,
   ) {
     return this.servicio.inscribir(req.user, id, dto.estudiantes);
+  }
+}
+
+/** Seguimiento de las tareas asignadas (cómo va cada estudiante). */
+@UseGuards(SesionGuard, PermisosGuard)
+@RequierePermisos('AGRO_ACTIVIDADES')
+@Controller('agronomia/seguimiento')
+export class SeguimientoController {
+  constructor(private readonly servicio: ReportesService) {}
+
+  @Get()
+  listar(@Req() req: RequestConUsuario, @Query() filtro: FiltroSeguimientoDto) {
+    return this.servicio.seguimiento(req.user, filtro);
   }
 }
 
