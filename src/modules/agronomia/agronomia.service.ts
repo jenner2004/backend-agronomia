@@ -225,8 +225,10 @@ export class AgronomiaService {
     const [tipos, lotes, insumos, cursos] = await Promise.all([
       this.tiposTarea(),
       this.db.query(
-        `SELECT lote_id AS id, codigo_lote, nombre_lote, etapa, edad_meses, cantidad_arboles
-           FROM v_lotes_edad ORDER BY nombre_lote`,
+        `SELECT e.lote_id AS id, e.codigo_lote, e.nombre_lote, e.etapa, e.edad_meses, e.cantidad_arboles,
+                (SELECT count(*)::int FROM plantas p
+                  WHERE p.lote_id = e.lote_id AND p.estado_planta <> 'INACTIVA') AS plantas_vivas
+           FROM v_lotes_edad e ORDER BY e.nombre_lote`,
       ),
       this.db.query(
         `SELECT id, nombre, categoria, unidad, stock_actual::float8 AS stock_actual
@@ -389,9 +391,9 @@ export class AgronomiaService {
    */
   async registrarConsumo(actor: UsuarioSesion, id: number, dto: ConsumoInsumoDto) {
     return this.db.transaction(async (m) => {
-      await this.tareaAccesible(m, actor, id);
+      const tarea = await this.tareaAccesible(m, actor, id);
       const [insumo] = await m.query(
-        `SELECT id, nombre, unidad, stock_actual::float8 AS stock FROM insumos WHERE id = $1 FOR UPDATE`,
+        `SELECT id, nombre, unidad, estado, stock_actual::float8 AS stock FROM insumos WHERE id = $1 FOR UPDATE`,
         [dto.insumo_id],
       );
       if (!insumo) throw new NotFoundException('Insumo no encontrado');
@@ -402,6 +404,8 @@ export class AgronomiaService {
         [id, dto.insumo_id],
       );
       const diferencia = Math.round((dto.cantidad_usada - (previo?.usado ?? 0)) * 100) / 100;
+      // Reenviar la misma cantidad (sincronización sin conexión) siempre se acepta: no cambia nada.
+      if (diferencia !== 0) await this.validarCambioConsumo(m, actor, tarea, insumo, diferencia);
       if (diferencia > insumo.stock) {
         throw new BadRequestException(
           `No hay stock suficiente de ${insumo.nombre}: quedan ${insumo.stock} ${insumo.unidad}`,
@@ -440,5 +444,45 @@ export class AgronomiaService {
       return { tarea_id: id, insumo_id: dto.insumo_id, cantidad_usada: dto.cantidad_usada };
     });
   }
-}
 
+  /**
+   * Reglas para cambiar el consumo de una tarea:
+   *  - El tipo de actividad debe consumir insumos, salvo que la actividad los haya planificado.
+   *  - Un insumo inactivo no se puede usar más (sí se puede bajar o corregir a la baja).
+   *  - Una tarea finalizada cuyos registros ya revisó el docente (ninguno por revisar) queda
+   *    cerrada para el estudiante; el docente sí puede corregirla.
+   */
+  private async validarCambioConsumo(
+    m: EntityManager,
+    actor: UsuarioSesion,
+    tarea: { id: number; estado: string },
+    insumo: { id: number; nombre: string; estado: string },
+    diferencia: number,
+  ) {
+    const [info]: { consume_insumos: boolean; tipo: string; planificado: boolean; por_revisar: number }[] =
+      await m.query(
+        `SELECT tt.consume_insumos, tt.nombre_tarea AS tipo,
+                EXISTS (SELECT 1 FROM planificacion_insumos pi
+                         WHERE pi.planificacion_id = t.planificacion_id AND pi.insumo_id = $2) AS planificado,
+                (SELECT count(*)::int FROM registros r
+                  WHERE r.tarea_id = t.id AND r.estado = 'REGISTRADO') AS por_revisar
+           FROM tareas t JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id
+          WHERE t.id = $1`,
+        [tarea.id, insumo.id],
+      );
+    if (diferencia > 0 && info && !info.consume_insumos && !info.planificado) {
+      throw new BadRequestException(`Las actividades de ${info.tipo} no usan insumos`);
+    }
+    if (diferencia > 0 && insumo.estado !== 'ACTIVO') {
+      throw new BadRequestException(`El insumo ${insumo.nombre} está inactivo y ya no se puede usar`);
+    }
+    if (
+      tarea.estado === 'FINALIZADA' && info && info.por_revisar === 0
+      && !actor.permisos.includes('AGRO_ACTIVIDADES')
+    ) {
+      throw new BadRequestException(
+        'La tarea ya está terminada y revisada: pide a tu docente que corrija el consumo',
+      );
+    }
+  }
+}

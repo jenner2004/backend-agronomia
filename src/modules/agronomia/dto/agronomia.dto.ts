@@ -18,6 +18,7 @@ import {
   MaxLength,
   Min,
   ValidateNested,
+  type ValidationArguments,
 } from 'class-validator';
 
 /** Recorta espacios y convierte "" en undefined (para que @IsOptional aplique). */
@@ -31,9 +32,18 @@ const vacioANulo = ({ value }: { value: unknown }) =>
   value === '' || value === null ? undefined : value;
 
 const FECHA = { strict: true, strictSeparator: true };
-const MSJ_FECHA = { message: 'Fecha inválida (formato AAAA-MM-DD)' };
+/** Dice qué campo falta o tiene mal la fecha (antes solo decía «Fecha inválida»). */
+const nombreCampo = (a: ValidationArguments) => `«${a.property.replace(/_/g, ' ')}»`;
+const MSJ_FECHA = {
+  message: (a: ValidationArguments) =>
+    a.value === undefined || a.value === null || a.value === ''
+      ? `Falta la fecha ${nombreCampo(a)}`
+      : `La fecha ${nombreCampo(a)} no es válida (formato AAAA-MM-DD)`,
+};
 const HORA = /^([01]\d|2[0-3]):[0-5]\d$/;
-const MSJ_HORA = { message: 'Hora inválida (formato HH:MM)' };
+const MSJ_HORA = {
+  message: (a: ValidationArguments) => `La hora ${nombreCampo(a)} no es válida (formato HH:MM)`,
+};
 
 export const ETAPAS_LOTE = ['PREPARACION_TERRENO', 'PLANTADO'] as const;
 export const CATEGORIAS_INSUMO = [

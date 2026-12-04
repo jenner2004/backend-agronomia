@@ -383,31 +383,46 @@ export class PlanificacionesService {
   }
 
   /** Cancela la actividad (y, si se pide, las siguientes de la misma serie). */
+  /**
+   * Cancela la actividad (o esta y las siguientes de la serie). Una actividad que algún estudiante ya
+   * terminó no se cancela, porque sí se hizo y debe seguir en los reportes: solo se cancelan las
+   * tareas de quienes no la terminaron y la actividad queda activa. Si ya la terminaron todos, 400.
+   */
   async cancelar(actor: UsuarioSesion, id: number, serie: boolean) {
     return this.db.transaction(async (m) => {
       const actual = await this.obtener(id, m);
+      const asignados: { estado: string }[] = actual.asignados;
+      const terminadas = asignados.filter((a) => a.estado === 'FINALIZADA').length;
+      if (terminadas > 0 && terminadas === asignados.length) {
+        throw new BadRequestException('No se puede cancelar: la actividad ya se terminó');
+      }
       const filas: { id: number; fecha: string }[] = await m.query(
-        `UPDATE planificaciones SET estado = 'CANCELADA'
-          WHERE estado = 'ACTIVA'
-            AND (id = $1 OR ($2 AND serie_id IS NOT NULL AND serie_id = $3 AND fecha >= $4))
-          RETURNING id, fecha::text AS fecha`,
+        `UPDATE planificaciones p SET estado = 'CANCELADA'
+          WHERE p.estado = 'ACTIVA'
+            AND (p.id = $1 OR ($2 AND p.serie_id IS NOT NULL AND p.serie_id = $3 AND p.fecha >= $4))
+            AND NOT EXISTS (SELECT 1 FROM tareas t WHERE t.planificacion_id = p.id AND t.estado = 'FINALIZADA')
+          RETURNING p.id, p.fecha::text AS fecha`,
         [id, serie, actual.serie_id, actual.fecha],
       ).then((r: [{ id: number; fecha: string }[], number]) => r[0]);
+      // La actual con tareas terminadas sigue ACTIVA; solo se cancelan las tareas que faltan.
+      const parcial = terminadas > 0 ? [id] : [];
       const tareas: { planificacion_id: number }[] = await m.query(
         `UPDATE tareas SET estado = 'CANCELADA'
           WHERE planificacion_id = ANY($1) AND estado IN ('PENDIENTE', 'EN_PROCESO')
           RETURNING planificacion_id`,
-        [filas.map((f) => f.id)],
+        [[...filas.map((f) => f.id), ...parcial]],
       ).then((r: [{ planificacion_id: number }[], number]) => r[0]);
-      await auditar(m, actor, ...filas.map((f) => {
-        const asignaciones = tareas.filter((t) => t.planificacion_id === f.id).length;
-        return {
-          tabla: 'planificaciones', accion: 'UPDATE' as const, registroId: f.id,
-          descripcion: `Cancelación de la actividad «${actual.titulo}» del ${f.fecha}`
-            + (asignaciones ? ` (${asignaciones} asignaciones canceladas)` : ''),
-        };
-      }));
-      return { canceladas: filas.length };
+      const cuenta = (pid: number) => tareas.filter((t) => t.planificacion_id === pid).length;
+      await auditar(m, actor, ...filas.map((f) => ({
+        tabla: 'planificaciones', accion: 'UPDATE' as const, registroId: f.id,
+        descripcion: `Cancelación de la actividad «${actual.titulo}» del ${f.fecha}`
+          + (cuenta(f.id) ? ` (${cuenta(f.id)} asignaciones canceladas)` : ''),
+      })), ...parcial.map((pid) => ({
+        tabla: 'planificaciones', accion: 'UPDATE' as const, registroId: pid,
+        descripcion: `Cancelación de ${cuenta(pid)} asignaciones sin terminar de «${actual.titulo}» `
+          + `(${terminadas} terminadas; la actividad sigue activa)`,
+      })));
+      return { canceladas: filas.length, tareas_canceladas: parcial.length ? cuenta(id) : 0, terminadas };
     });
   }
 
