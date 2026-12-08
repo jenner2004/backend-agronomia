@@ -7,6 +7,7 @@ import { AgronomiaModule } from './modules/agronomia/agronomia.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
+import { opcionesConexionBase } from './common/config/conexion-base';
 
 @Module({
   controllers: [AppController],
@@ -27,6 +28,7 @@ import { AppService } from './app.service';
         database: configService.get<string>('DB_NAME'),
         entities: [],
         synchronize: false,
+        ...opcionesConexionBase(configService),
       }),
       inject: [ConfigService],
     }),

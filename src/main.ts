@@ -4,6 +4,7 @@ import { ValidationPipe } from '@nestjs/common';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
+import { errorDeValidacion } from './common/validacion/mensajes-validacion';
 
 /**
  * Normaliza un origen de CORS: quita espacios, comillas, la barra final y
@@ -42,7 +43,7 @@ async function bootstrap() {
 
   app.useGlobalFilters(new HttpExceptionFilter());
   app.useGlobalPipes(
-    new ValidationPipe({ whitelist: true, transform: true }),
+    new ValidationPipe({ whitelist: true, transform: true, exceptionFactory: errorDeValidacion }),
   );
 
   const port = process.env.PORT ?? 3006;

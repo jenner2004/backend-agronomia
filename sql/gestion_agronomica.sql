@@ -1,5 +1,5 @@
 -- =============================================================================
--- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 13
+-- Gestión agronómica (García Palma Jandry Jenner): cambios a guanabana3, versión 14
 -- Solo toca tablas del módulo (lotes, plantas, tipos_tarea, tareas) y las del
 -- control de acceso que administra este proyecto (permisos, rol_permisos; y solo
 -- índices en carrera_permisos, usuario_permisos y usuarios).
@@ -7,7 +7,8 @@
 -- versión 11 agrega a «registros» las columnas y reglas que pidió Producción
 -- (Jordan, documento del 26/10) y la 12 el motivo de anulación (mensaje del 04/11);
 -- el contenido de los registros sigue siendo suyo. La 13 agrega las fotos de evidencia
--- (tabla evidencias_foto, del ERP), que solo referencian registros y fito_afectaciones.
+-- (tabla evidencias_foto, del ERP), que solo referencian registros y fito_afectaciones;
+-- la 14 cambia el máximo de fotos cuando la actividad marca plantas (acuerdo con Jordan, 30/11).
 -- Solo AGREGA columnas, tablas, vistas, restricciones, datos y triggers (tareas, lotes).
 -- No borra nada del grupo.
 -- Las fechas de alta y cambio se registran en la tabla auditoria, no en columnas
@@ -910,6 +911,11 @@ UPDATE public.tipos_tarea_campos c SET obligatorio = false
 --    mínimo y máximo por evento.
 --  · El docente no aprueba foto por foto: valida el registro o el evento y puede
 --    ocultar una foto con motivo (no se borra el archivo).
+--  · Versión 14 (acuerdo con Jordan, 30/11): si la actividad de Producción marcó
+--    plantas (planificacion_plantas), cada foto va con el registro de su planta
+--    (registro_id obligatorio) y el máximo es 2 por planta, sin tope por tarea. El
+--    mínimo sigue siendo por tarea (fotos_minimas). Para todo el lote y en Sanidad
+--    sigue el máximo de 5 por tarea o por evento.
 -- =============================================================================
 
 -- Fotos mínimas por tarea (Producción) o por evento ligado a una tarea (Sanidad).
@@ -928,7 +934,7 @@ DO $$ BEGIN
   ALTER TABLE public.tipos_tarea ADD CONSTRAINT chk_tipos_tarea_fotos_minimas CHECK (fotos_minimas BETWEEN 0 AND 5);
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 COMMENT ON COLUMN public.tipos_tarea.fotos_minimas IS
-  'Fotos visibles que exige el ERP para finalizar cada tarea de este tipo (Producción) o en cada evento de Sanidad ligado a una tarea de este tipo. 0 = opcionales (máximo 5).';
+  'Fotos visibles que exige el ERP para finalizar cada tarea de este tipo (Producción) o en cada evento de Sanidad ligado a una tarea de este tipo. 0 = opcionales. Máximo: 5 por tarea o evento, o 2 por planta si la actividad marcó plantas (v14).';
 
 CREATE TABLE IF NOT EXISTS public.evidencias_foto (
   id                   serial PRIMARY KEY,
@@ -971,8 +977,8 @@ CREATE TABLE IF NOT EXISTS public.evidencias_foto (
 COMMENT ON TABLE public.evidencias_foto IS
   'Fotos de evidencia (v13). El archivo está en uploads/ del ERP; aquí solo la ficha. Se escribe solo por la API del ERP.';
 COMMENT ON COLUMN public.evidencias_foto.uuid IS 'Lo genera la app al tomar la foto: si reenvía la misma, no se duplica.';
-COMMENT ON COLUMN public.evidencias_foto.tarea_id IS 'Tarea de Producción de la foto (cuenta para su mínimo y su máximo).';
-COMMENT ON COLUMN public.evidencias_foto.registro_id IS 'Opcional: registro (planta) que muestra la foto; debe ser de la misma tarea.';
+COMMENT ON COLUMN public.evidencias_foto.tarea_id IS 'Tarea de la foto (cuenta para su mínimo; el máximo es por tarea o, si la actividad marcó plantas, por planta).';
+COMMENT ON COLUMN public.evidencias_foto.registro_id IS 'Registro (planta) que muestra la foto; debe ser de la misma tarea. Obligatorio si la actividad marcó plantas (v14).';
 COMMENT ON COLUMN public.evidencias_foto.afectacion_evento_id IS 'Evento de fito_afectaciones (Sanidad): el id del evento, no el de la afectación.';
 COMMENT ON COLUMN public.evidencias_foto.usuario_id IS 'Quién la subió (sale del token).';
 COMMENT ON COLUMN public.evidencias_foto.ruta IS 'Archivo relativo a uploads/ (evidencias/AAAA/MM/<uuid>.jpg).';
@@ -1005,8 +1011,20 @@ RETURNS integer LANGUAGE sql STABLE AS $$
      AND (r.id IS NULL OR r.estado::text <> 'ANULADO')
 $$;
 
+-- ¿Las fotos de la tarea se cuentan por planta? (v14) Sí, si es de Producción y su
+-- actividad marcó plantas. Entonces cada foto lleva su registro y hay máximo 2 por planta.
+CREATE OR REPLACE FUNCTION public.fotos_por_planta_tarea(p_tarea integer)
+RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.tareas t
+      JOIN public.tipos_tarea tt ON tt.id = t.tipo_tarea_id
+      JOIN public.planificacion_plantas pp ON pp.planificacion_id = t.planificacion_id
+     WHERE t.id = p_tarea AND tt.app_registro = 'PRODUCCION')
+$$;
+
 -- Reglas de la foto: registro de la misma tarea, nada anulado ni cancelado, solo la sube
--- el dueño (el estudiante de la tarea o quien registró el evento) y máximo 5 visibles.
+-- el dueño (el estudiante de la tarea o quien registró el evento) y máximo de visibles:
+-- 2 por planta si la actividad marcó plantas (v14); si no, 5 por tarea o por evento.
 CREATE OR REPLACE FUNCTION public.evidencias_validar()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
@@ -1017,6 +1035,8 @@ DECLARE
   e_usuario integer;
   e_estado  text;
   visibles  integer;
+  r_planta  integer;
+  por_planta boolean := false;
   cambia_destino boolean;
 BEGIN
   cambia_destino := TG_OP = 'INSERT'
@@ -1025,7 +1045,8 @@ BEGIN
     OR NEW.afectacion_evento_id IS DISTINCT FROM OLD.afectacion_evento_id;
 
   IF NEW.registro_id IS NOT NULL THEN
-    SELECT tarea_id, estado::text INTO r_tarea, r_estado FROM public.registros WHERE id = NEW.registro_id;
+    SELECT tarea_id, estado::text, planta_id INTO r_tarea, r_estado, r_planta
+      FROM public.registros WHERE id = NEW.registro_id;
     IF FOUND THEN
       IF NEW.tarea_id IS NULL THEN
         NEW.tarea_id := r_tarea;  -- basta con mandar el registro
@@ -1054,6 +1075,10 @@ BEGIN
             USING ERRCODE = 'check_violation';
         END IF;
       END IF;
+      IF NEW.registro_id IS NULL AND public.fotos_por_planta_tarea(NEW.tarea_id) THEN
+        RAISE EXCEPTION 'La actividad marcó plantas: la foto va con el registro de su planta (registro_id o registro_uuid)'
+          USING ERRCODE = 'check_violation';
+      END IF;
     ELSIF NEW.afectacion_evento_id IS NOT NULL THEN
       IF to_regclass('public.fito_afectaciones') IS NULL THEN
         RAISE EXCEPTION 'No existe la tabla fito_afectaciones (Sanidad)' USING ERRCODE = 'check_violation';
@@ -1070,9 +1095,22 @@ BEGIN
     END IF;
   END IF;
 
-  -- Máximo 5 visibles por tarea (sin contar las de registros anulados) o por evento
+  -- Máximo de visibles (sin contar las de registros anulados): 2 por planta si la
+  -- actividad marcó plantas (v14); si no, 5 por tarea o por evento.
   IF NOT NEW.oculta AND (cambia_destino OR OLD.oculta) THEN
-    IF NEW.tarea_id IS NOT NULL THEN
+    IF NEW.tarea_id IS NOT NULL AND NEW.registro_id IS NOT NULL THEN
+      por_planta := public.fotos_por_planta_tarea(NEW.tarea_id);
+    END IF;
+    IF por_planta THEN
+      SELECT count(*) INTO visibles
+        FROM public.evidencias_foto f JOIN public.registros r ON r.id = f.registro_id
+       WHERE f.tarea_id = NEW.tarea_id AND NOT f.oculta AND f.id IS DISTINCT FROM NEW.id
+         AND r.estado::text <> 'ANULADO'
+         AND (r.id = NEW.registro_id OR (r_planta IS NOT NULL AND r.planta_id = r_planta));
+      IF visibles >= 2 THEN
+        RAISE EXCEPTION 'Esa planta ya tiene 2 fotos visibles (máximo por planta)' USING ERRCODE = 'check_violation';
+      END IF;
+    ELSIF NEW.tarea_id IS NOT NULL THEN
       SELECT count(*) INTO visibles
         FROM public.evidencias_foto f LEFT JOIN public.registros r ON r.id = f.registro_id
        WHERE f.tarea_id = NEW.tarea_id AND NOT f.oculta AND f.id IS DISTINCT FROM NEW.id
@@ -1081,7 +1119,7 @@ BEGIN
       SELECT count(*) INTO visibles FROM public.evidencias_foto f
        WHERE f.afectacion_evento_id = NEW.afectacion_evento_id AND NOT f.oculta AND f.id IS DISTINCT FROM NEW.id;
     END IF;
-    IF visibles >= 5 THEN
+    IF NOT por_planta AND visibles >= 5 THEN
       RAISE EXCEPTION 'Ya hay 5 fotos visibles (máximo)' USING ERRCODE = 'check_violation';
     END IF;
   END IF;
@@ -1098,12 +1136,13 @@ SELECT t.id AS tarea_id,
        t.tipo_tarea_id,
        tt.fotos_minimas,
        f.visibles AS fotos_visibles,
-       greatest(tt.fotos_minimas - f.visibles, 0) AS fotos_faltantes
+       greatest(tt.fotos_minimas - f.visibles, 0) AS fotos_faltantes,
+       public.fotos_por_planta_tarea(t.id) AS fotos_por_planta
   FROM public.tareas t
   JOIN public.tipos_tarea tt ON tt.id = t.tipo_tarea_id
  CROSS JOIN LATERAL (SELECT public.fotos_visibles_tarea(t.id) AS visibles) f
  WHERE tt.app_registro = 'PRODUCCION';
 COMMENT ON VIEW public.v_tareas_evidencia IS
-  'Fotos visibles y faltantes de cada tarea de Producción (v13). Las de Sanidad se cuentan por evento.';
+  'Fotos visibles y faltantes de cada tarea de Producción (v13). fotos_por_planta (v14): la actividad marcó plantas y el máximo es 2 por planta. Las de Sanidad se cuentan por evento.';
 
 COMMIT;

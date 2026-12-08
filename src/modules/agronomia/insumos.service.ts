@@ -55,6 +55,22 @@ export class InsumosService {
   async actualizar(actor: UsuarioSesion, id: number, dto: ActualizarInsumoDto) {
     const actual = await this.obtener(id);
     await this.db.transaction(async (m) => {
+      if (dto.unidad && dto.unidad !== actual.unidad) {
+        // El stock, los movimientos y los consumos están en la unidad anterior: cambiarla los falsearía.
+        const [{ usado }] = await m.query(
+          `SELECT (i.stock_actual <> 0
+                   OR EXISTS (SELECT 1 FROM movimientos_insumo mi WHERE mi.insumo_id = i.id)
+                   OR EXISTS (SELECT 1 FROM planificacion_insumos pi WHERE pi.insumo_id = i.id)
+                   OR EXISTS (SELECT 1 FROM tarea_insumos ti WHERE ti.insumo_id = i.id)) AS usado
+             FROM insumos i WHERE i.id = $1 FOR UPDATE`,
+          [id],
+        );
+        if (usado) {
+          throw new BadRequestException(
+            'No se puede cambiar la unidad: el insumo ya tiene stock, movimientos o consumos en esa unidad',
+          );
+        }
+      }
       await m.query(
         `UPDATE insumos SET nombre = coalesce($2, nombre), categoria = coalesce($3::insumos_categoria_enum, categoria),
                 unidad = coalesce($4, unidad), stock_minimo = coalesce($5, stock_minimo),

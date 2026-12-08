@@ -18,6 +18,7 @@ import {
   MaxLength,
   Min,
   ValidateNested,
+  type ValidationArguments,
 } from 'class-validator';
 
 /** Recorta espacios y convierte "" en undefined (para que @IsOptional aplique). */
@@ -31,9 +32,18 @@ const vacioANulo = ({ value }: { value: unknown }) =>
   value === '' || value === null ? undefined : value;
 
 const FECHA = { strict: true, strictSeparator: true };
-const MSJ_FECHA = { message: 'Fecha inválida (formato AAAA-MM-DD)' };
+/** Dice qué campo falta o tiene mal la fecha (antes solo decía «Fecha inválida»). */
+const nombreCampo = (a: ValidationArguments) => `«${a.property.replace(/_/g, ' ')}»`;
+const MSJ_FECHA = {
+  message: (a: ValidationArguments) =>
+    a.value === undefined || a.value === null || a.value === ''
+      ? `Falta la fecha ${nombreCampo(a)}`
+      : `La fecha ${nombreCampo(a)} no es válida (formato AAAA-MM-DD)`,
+};
 const HORA = /^([01]\d|2[0-3]):[0-5]\d$/;
-const MSJ_HORA = { message: 'Hora inválida (formato HH:MM)' };
+const MSJ_HORA = {
+  message: (a: ValidationArguments) => `La hora ${nombreCampo(a)} no es válida (formato HH:MM)`,
+};
 
 export const ETAPAS_LOTE = ['PREPARACION_TERRENO', 'PLANTADO'] as const;
 export const CATEGORIAS_INSUMO = [
@@ -45,6 +55,8 @@ export const CATEGORIAS_INSUMO = [
   'HERRAMIENTA',
   'OTRO',
 ] as const;
+/** Unidades de medida de los insumos (lista cerrada para no tener «kg», «Kg» y «kilos» a la vez). */
+export const UNIDADES_INSUMO = ['kg', 'g', 'lb', 'qq', 'L', 'mL', 'gal', 'saco', 'funda', 'unidad'] as const;
 export const PRIORIDADES = ['ALTA', 'MEDIA', 'BAJA'] as const;
 export const ESTADOS_TAREA = ['PENDIENTE', 'EN_PROCESO', 'FINALIZADA'] as const;
 
@@ -69,6 +81,68 @@ export class FiltroReporteDto extends RangoFechasDto {
   @Type(() => Number)
   @IsInt()
   curso_id?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  tipo_tarea_id?: number;
+}
+
+/** Historial de actividades (HU02): los filtros de los reportes más una búsqueda de texto. */
+export class FiltroHistorialDto extends FiltroReporteDto {
+  @Transform(limpiar)
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  busqueda?: string;
+}
+
+/**
+ * Seguimiento de tareas: las actividades asignadas y cómo va cada estudiante.
+ * `estado` ABIERTAS = las que tienen tareas sin terminar (también las vencidas de
+ * antes del periodo); `mias` = solo las que planificó el usuario.
+ */
+export class FiltroSeguimientoDto extends FiltroHistorialDto {
+  @IsOptional()
+  @IsIn(['ABIERTAS', 'TODAS'])
+  estado?: 'ABIERTAS' | 'TODAS';
+
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === 'true' || value === '1')
+  @IsBoolean()
+  mias?: boolean;
+}
+
+/**
+ * Filtros del panel (HU03). Todos opcionales: sin periodo se usa el mes en curso.
+ * Las cifras «de hoy» (tareas de hoy, vencidas) solo usan el lote y el tipo.
+ */
+export class FiltroPanelDto {
+  @IsOptional()
+  @IsISO8601(FECHA, MSJ_FECHA)
+  desde?: string;
+
+  @IsOptional()
+  @IsISO8601(FECHA, MSJ_FECHA)
+  hasta?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  lote_id?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  tipo_tarea_id?: number;
+}
+
+/** Búsqueda general de información agronómica. */
+export class BusquedaDto {
+  @Transform(limpiar)
+  @IsString({ message: 'Escribe qué buscar' })
+  @Length(2, 100, { message: 'Escribe al menos 2 caracteres' })
+  q: string;
 }
 
 // ------------------------------------------------------------------ lotes
@@ -174,10 +248,12 @@ export class ActualizarLoteDto extends CrearLoteDto {
 export const ESTADOS_PLANTA = ['ACTIVA', 'EN_PRODUCCION', 'ENFERMA', 'INACTIVA'] as const;
 
 export class CrearTerrenoDto {
+  /** Vacío al crear = el siguiente libre (T001, T002…); vacío al editar = se conserva. */
   @Transform(limpiar)
+  @IsOptional()
   @IsString()
   @Length(1, 20, { message: 'El código debe tener entre 1 y 20 caracteres' })
-  codigo: string;
+  codigo?: string;
 
   @Transform(limpiar)
   @IsString()
@@ -530,10 +606,8 @@ export class CrearInsumoDto {
   @IsIn(CATEGORIAS_INSUMO, { message: 'Categoría inválida' })
   categoria: (typeof CATEGORIAS_INSUMO)[number];
 
-  @Transform(limpiar)
-  @IsString()
-  @Length(1, 20, { message: 'Indique la unidad (kg, L, unidad…)' })
-  unidad: string;
+  @IsIn(UNIDADES_INSUMO, { message: 'Unidad inválida: elija una de la lista' })
+  unidad: (typeof UNIDADES_INSUMO)[number];
 
   @Transform(vacioANulo)
   @IsOptional()
@@ -559,11 +633,9 @@ export class ActualizarInsumoDto {
   @IsIn(CATEGORIAS_INSUMO, { message: 'Categoría inválida' })
   categoria?: (typeof CATEGORIAS_INSUMO)[number];
 
-  @Transform(limpiar)
   @IsOptional()
-  @IsString()
-  @Length(1, 20)
-  unidad?: string;
+  @IsIn(UNIDADES_INSUMO, { message: 'Unidad inválida: elija una de la lista' })
+  unidad?: (typeof UNIDADES_INSUMO)[number];
 
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })
@@ -760,6 +832,11 @@ export class SubirEvidenciaDto {
   @IsInt({ message: 'afectacion_evento_id debe ser un número' })
   afectacion_evento_id?: number;
 
+  /** Alternativa a afectacion_evento_id si Sanidad agregó fito_afectaciones.uuid. */
+  @IsOptional()
+  @IsUUID('all', { message: 'afectacion_evento_uuid debe ser un UUID' })
+  afectacion_evento_uuid?: string;
+
   @IsOptional()
   @IsISO8601({ strict: true }, { message: 'tomada_en debe ser fecha y hora ISO 8601' })
   tomada_en?: string;
@@ -804,4 +881,42 @@ export class OcultarEvidenciaDto {
   @IsString()
   @Length(3, 300, { message: 'El motivo debe tener entre 3 y 300 caracteres' })
   motivo?: string;
+}
+
+// ------------------------------------------------------- tipos de actividad
+
+export const APPS_REGISTRO = ['PRODUCCION', 'SANIDAD'] as const;
+export const ESTADOS_TIPO = ['ACTIVO', 'INACTIVO'] as const;
+
+/** Catálogo de tipos de actividad (los campos que devuelve cada app no se editan aquí). */
+export class TipoTareaDto {
+  @Transform(limpiar)
+  @IsString()
+  @Length(3, 100, { message: 'El nombre debe tener entre 3 y 100 caracteres' })
+  nombre: string;
+
+  @Transform(limpiar)
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  descripcion?: string;
+
+  @Transform(limpiar)
+  @IsOptional()
+  @Matches(/^#[0-9A-Fa-f]{6}$/, { message: 'Color inválido (formato #RRGGBB)' })
+  color?: string;
+
+  @IsBoolean()
+  consume_insumos: boolean;
+
+  @IsIn(APPS_REGISTRO, { message: 'App de registro inválida' })
+  app_registro: (typeof APPS_REGISTRO)[number];
+
+  @IsInt()
+  @Min(0, { message: 'Las fotos mínimas van de 0 a 5' })
+  @Max(5, { message: 'Las fotos mínimas van de 0 a 5' })
+  fotos_minimas: number;
+
+  @IsIn(ESTADOS_TIPO, { message: 'Estado inválido' })
+  estado: (typeof ESTADOS_TIPO)[number];
 }

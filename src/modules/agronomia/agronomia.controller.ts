@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -31,6 +32,7 @@ import {
   ActualizarPlanificacionDto,
   ActualizarPlantaDto,
   AsignarEstudiantesDto,
+  BusquedaDto,
   ConsumoInsumoDto,
   CrearCursoDto,
   CrearInsumoDto,
@@ -43,6 +45,9 @@ import {
   EstudiantesCursoDto,
   FiltroAfectacionesDto,
   FiltroEvidenciasDto,
+  FiltroHistorialDto,
+  FiltroSeguimientoDto,
+  FiltroPanelDto,
   FiltroReporteDto,
   FiltroResultadosDto,
   MovimientoInsumoDto,
@@ -52,6 +57,7 @@ import {
   RepartirTerrenoDto,
   RetirarDto,
   SubirEvidenciaDto,
+  TipoTareaDto,
   ValidacionRegistroDto,
 } from './dto/agronomia.dto';
 import { AgronomiaService } from './agronomia.service';
@@ -66,6 +72,7 @@ import { ResultadosService } from './resultados.service';
 import { SanidadService } from './sanidad.service';
 import { CondicionesService } from './condiciones.service';
 import { EvidenciasService } from './evidencias.service';
+import { ConfiguracionService } from './configuracion.service';
 
 const enteroOpcional = new ParseIntPipe({ optional: true });
 
@@ -73,12 +80,21 @@ const enteroOpcional = new ParseIntPipe({ optional: true });
 @UseGuards(SesionGuard, PermisosGuard)
 @Controller('agronomia')
 export class AgronomiaController {
-  constructor(private readonly servicio: AgronomiaService) {}
+  constructor(
+    private readonly servicio: AgronomiaService,
+    private readonly configuracion: ConfiguracionService,
+  ) {}
 
   @RequierePermisos('AGRO_DASHBOARD')
   @Get('panel')
-  panel() {
-    return this.servicio.panel();
+  panel(@Req() req: RequestConUsuario, @Query() filtro: FiltroPanelDto) {
+    return this.servicio.panel(req.user, filtro);
+  }
+
+  // Cualquier usuario con sesión: cada sección sale solo si tiene el permiso de verla.
+  @Get('buscar')
+  buscar(@Req() req: RequestConUsuario, @Query() dto: BusquedaDto) {
+    return this.configuracion.buscar(req.user, dto.q);
   }
 
   @RequierePermisos('AGRO_ACTIVIDADES', 'AGRO_LOTES', 'AGRO_RECOMENDACIONES', 'AGRO_CURSOS')
@@ -190,6 +206,12 @@ export class TerrenosController {
   @Get()
   listar(@Query('retirados', new DefaultValuePipe(false), ParseBoolPipe) retirados: boolean) {
     return this.servicio.listar(retirados);
+  }
+
+  /** Código que se propone para un terreno nuevo (se puede cambiar). */
+  @Get('siguiente-codigo')
+  siguienteCodigo() {
+    return this.servicio.siguienteCodigo();
   }
 
   @RequierePermisos('AGRO_LOTES', 'AGRO_CONSULTAR')
@@ -421,6 +443,19 @@ export class CursosController {
   }
 }
 
+/** Seguimiento de las tareas asignadas (cómo va cada estudiante). */
+@UseGuards(SesionGuard, PermisosGuard)
+@RequierePermisos('AGRO_ACTIVIDADES')
+@Controller('agronomia/seguimiento')
+export class SeguimientoController {
+  constructor(private readonly servicio: ReportesService) {}
+
+  @Get()
+  listar(@Req() req: RequestConUsuario, @Query() filtro: FiltroSeguimientoDto) {
+    return this.servicio.seguimiento(req.user, filtro);
+  }
+}
+
 @UseGuards(SesionGuard, PermisosGuard)
 @RequierePermisos('AGRO_REPORTES')
 @Controller('agronomia/reportes')
@@ -435,6 +470,11 @@ export class ReportesController {
   @Get('insumos')
   insumos(@Req() req: RequestConUsuario, @Query() filtro: FiltroReporteDto) {
     return this.servicio.insumos(req.user, filtro);
+  }
+
+  @Get('historial')
+  historial(@Req() req: RequestConUsuario, @Query() filtro: FiltroHistorialDto) {
+    return this.servicio.historial(req.user, filtro);
   }
 
   @Get('lote')
@@ -539,5 +579,51 @@ export class EvidenciasController {
   @Patch(':id/ocultar')
   ocultar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: OcultarEvidenciaDto) {
     return this.servicio.ocultar(req.user, id, dto);
+  }
+}
+
+/**
+ * Catálogo de tipos de actividad: nombre, color, app que lo registra, si consume
+ * insumos y cuántas fotos de evidencia exige (antes solo se cambiaba por SQL).
+ */
+@UseGuards(SesionGuard, PermisosGuard)
+@RequierePermisos('AGRO_RECOMENDACIONES')
+@Controller('agronomia/configuracion/tipos-tarea')
+export class TiposTareaController {
+  constructor(private readonly servicio: ConfiguracionService) {}
+
+  @Get()
+  listar() {
+    return this.servicio.tipos();
+  }
+
+  @Post()
+  crear(@Req() req: RequestConUsuario, @Body() dto: TipoTareaDto) {
+    return this.servicio.crearTipo(req.user, dto);
+  }
+
+  @Put(':id')
+  actualizar(@Req() req: RequestConUsuario, @Param('id', ParseIntPipe) id: number, @Body() dto: TipoTareaDto) {
+    return this.servicio.actualizarTipo(req.user, id, dto);
+  }
+}
+
+/**
+ * Datos de los sensores de Monitoreo ambiental (Pallaroso), solo lectura: última
+ * lectura de cada sensor, su serie diaria y las lecturas recientes.
+ */
+@UseGuards(SesionGuard, PermisosGuard)
+@RequierePermisos('MONITOREO_CONSULTAR', 'AGRO_LOTES')
+@Controller('agronomia/sensores')
+export class SensoresController {
+  constructor(private readonly condiciones: CondicionesService) {}
+
+  @Get()
+  listar(
+    @Query('lote_id', enteroOpcional) loteId?: number,
+    @Query('dias', new DefaultValuePipe(7), ParseIntPipe) dias = 7,
+  ) {
+    if (dias < 1 || dias > 90) throw new BadRequestException('dias debe estar entre 1 y 90');
+    return this.condiciones.general(loteId, dias);
   }
 }

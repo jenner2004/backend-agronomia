@@ -1,10 +1,11 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import type { UsuarioSesion } from '../auth/guards/sesion.guard';
-import { FiltroReporteDto } from './dto/agronomia.dto';
-import { diaFinalizacion, edadMesesSql, esAdmin, validarRango } from './comun';
+import { FiltroHistorialDto, FiltroReporteDto, FiltroSeguimientoDto } from './dto/agronomia.dto';
+import { diaFinalizacion, edadMesesSql, esAdmin, escaparLike, validarRango } from './comun';
 import { SanidadService } from './sanidad.service';
 import { CondicionesService } from './condiciones.service';
+import { EvidenciasService } from './evidencias.service';
 
 /** Rango máximo de un reporte (un año y algo, para comparar semestres). */
 const MAX_DIAS = 400;
@@ -27,10 +28,11 @@ const SITUACION = `
        WHEN t.fecha_fin < ${HOY} THEN 'VENCIDA'
        ELSE 'EN_CURSO' END`;
 
-/** Filtro de tareas `t` por periodo ($1, $2), lote ($3) y curso ($4). */
+/** Filtro de tareas `t` por periodo ($1, $2), lote ($3), curso ($4) y tipo de actividad ($5). */
 const FILTRO_TAREAS = `
   ${FECHA_TAREA} BETWEEN $1::date AND $2::date
   AND ($3::int IS NULL OR t.lote_id = $3)
+  AND ($5::int IS NULL OR t.tipo_tarea_id = $5)
   AND ($4::int IS NULL OR EXISTS (SELECT 1 FROM curso_estudiantes ce
                                    WHERE ce.curso_id = $4 AND ce.estudiante_id = t.usuario_id))`;
 
@@ -43,6 +45,16 @@ const VALIDADA = `(t.estado = 'FINALIZADA'
   AND NOT EXISTS (SELECT 1 FROM registros rg WHERE rg.tarea_id = t.id AND rg.estado = 'REGISTRADO'))`;
 
 export type Situacion = 'A_TIEMPO' | 'CON_ATRASO' | 'SIN_FECHA' | 'VENCIDA' | 'EN_CURSO' | 'CANCELADA';
+
+/** Una tarea en el seguimiento (fila de la consulta). */
+interface SeguimientoFila {
+  tarea_id: number; planificacion_id: number | null; actividad: string; tipo: string; color: string | null;
+  app_registro: string; lote_id: number; lote: string; fecha_inicio: string; fecha: string;
+  hora_inicio: string | null; prioridad: string; curso: string | null; creado_por: string | null;
+  plantas_objetivo: number; estudiante_id: number; estudiante: string; estado: string; situacion: Situacion;
+  finalizada: string | null; por_revisar: number; validados: number; anulados: number;
+  plantas_registradas: number; ultimo_registro: string | null;
+}
 
 export interface Conteo {
   total: number;
@@ -112,6 +124,7 @@ export class ReportesService {
     private readonly db: DataSource,
     private readonly sanidad: SanidadService,
     private readonly condiciones: CondicionesService,
+    private readonly evidencias: EvidenciasService,
   ) {}
 
   /** Valida el rango y que un docente solo filtre por sus propios cursos. */
@@ -124,7 +137,7 @@ export class ReportesService {
         throw new ForbiddenException('Solo puedes ver los reportes de tus propios cursos');
       }
     }
-    return [f.desde, f.hasta, f.lote_id ?? null, f.curso_id ?? null];
+    return [f.desde, f.hasta, f.lote_id ?? null, f.curso_id ?? null, f.tipo_tarea_id ?? null];
   }
 
   // -------------------------------------------------- 1. cumplimiento
@@ -153,8 +166,9 @@ export class ReportesService {
           `SELECT count(*)::int AS sin_asignar FROM planificaciones p
             WHERE p.estado = 'ACTIVA' AND p.fecha BETWEEN $1::date AND $2::date
               AND ($3::int IS NULL OR p.lote_id = $3)
+              AND ($4::int IS NULL OR p.tipo_tarea_id = $4)
               AND NOT EXISTS (SELECT 1 FROM tareas t WHERE t.planificacion_id = p.id AND t.estado <> 'CANCELADA')`,
-          params.slice(0, 3),
+          [...params.slice(0, 3), params[4]],
         );
     const orden = { ALTA: 0, MEDIA: 1, BAJA: 2 } as Record<string, number>;
     return {
@@ -262,8 +276,9 @@ export class ReportesService {
            JOIN tipos_tarea tt ON tt.id = p.tipo_tarea_id
            LEFT JOIN recomendaciones r ON r.id = p.recomendacion_id
           WHERE p.lote_id = $3 AND p.fecha BETWEEN $1::date AND $2::date
+            AND ($4::int IS NULL OR p.tipo_tarea_id = $4)
           ORDER BY p.fecha, p.hora_inicio NULLS FIRST, p.id`,
-        params.slice(0, 3),
+        [...params.slice(0, 3), params[4]],
       ),
       // Tareas antiguas, anteriores al calendario (sin planificación).
       this.db.query(
@@ -290,6 +305,178 @@ export class ReportesService {
     return { lote, resumen: contar(resumen), actividades, tareas_sueltas: sueltas, sanidad, ambiente };
   }
 
+  // -------------------------------------------------- 3b. historial (HU02)
+
+  /**
+   * Historial de actividades: una fila por tarea (actividad y estudiante) con el
+   * tipo, la fecha, el responsable, su situación y el registro que devolvió
+   * (uno por planta desde la v11). Filtra por periodo, lote, tipo, curso y texto
+   * (título, lote, tipo, estudiante, planta u observación).
+   */
+  async historial(actor: UsuarioSesion, f: FiltroHistorialDto) {
+    const params = await this.validar(actor, f);
+    const texto = f.busqueda ? `%${escaparLike(f.busqueda)}%` : null;
+    const filas: Record<string, unknown>[] = await this.db.query(
+      `SELECT t.id AS tarea_id, t.planificacion_id, coalesce(p.titulo, tt.nombre_tarea) AS actividad,
+              tt.nombre_tarea AS tipo, tt.color, tt.app_registro, t.lote_id, l.nombre_lote AS lote,
+              t.fecha_inicio::text AS fecha_inicio, ${FECHA_TAREA}::text AS fecha,
+              ${diaFinalizacion()}::text AS finalizada, t.estado, ${SITUACION} AS situacion,
+              coalesce(p.prioridad::text, 'MEDIA') AS prioridad,
+              u.id AS estudiante_id, trim(u.nombres || ' ' || u.apellidos) AS responsable,
+              coalesce(p.observacion, t.observacion) AS observacion,
+              coalesce((SELECT json_agg(json_build_object(
+                          'id', rg.id, 'planta', pl.codigo_planta, 'estado', rg.estado,
+                          'fecha', coalesce(rg.fecha_1, (rg.fecha_registro AT TIME ZONE 'America/Guayaquil')::date)::text,
+                          'descripcion', rg.descripcion, 'motivo_anulacion', rg.motivo_anulacion)
+                          ORDER BY pl.codigo_planta NULLS FIRST, rg.id)
+                          FROM registros rg LEFT JOIN plantas pl ON pl.id = rg.planta_id
+                         WHERE rg.tarea_id = t.id), '[]') AS registros
+         FROM tareas t
+         JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id
+         JOIN lotes l ON l.id = t.lote_id
+         JOIN usuarios u ON u.id = t.usuario_id
+         LEFT JOIN planificaciones p ON p.id = t.planificacion_id
+        WHERE ${FILTRO_TAREAS}
+          AND ($6::text IS NULL OR concat_ws(' ', p.titulo, tt.nombre_tarea, l.nombre_lote, l.codigo_lote,
+                 u.nombres, u.apellidos, p.observacion, t.observacion) ILIKE $6
+               OR EXISTS (SELECT 1 FROM registros rg JOIN plantas pl ON pl.id = rg.planta_id
+                           WHERE rg.tarea_id = t.id AND pl.codigo_planta ILIKE $6))
+        ORDER BY ${FECHA_TAREA} DESC, t.id DESC
+        LIMIT 501`,
+      [...params, texto],
+    );
+    const limitado = filas.length > 500;
+    return { limitado, filas: filas.slice(0, 500) };
+  }
+
+  // -------------------------------------------------- seguimiento
+
+  /**
+   * Seguimiento de las tareas asignadas: cada actividad con sus estudiantes y
+   * cómo va cada uno (estado, situación, plantas registradas, registros por
+   * revisar y fotos). Con `estado` ABIERTAS salen también las tareas sin
+   * terminar de antes del periodo (vencidas), para no perderlas de vista.
+   */
+  async seguimiento(actor: UsuarioSesion, f: FiltroSeguimientoDto) {
+    const params = await this.validar(actor, f);
+    const abiertas = (f.estado ?? 'ABIERTAS') === 'ABIERTAS';
+    const texto = f.busqueda ? `%${escaparLike(f.busqueda)}%` : null;
+    const enPeriodo = `${FECHA_TAREA} BETWEEN $1::date AND $2::date`;
+    const filtro = FILTRO_TAREAS.replace(
+      enPeriodo,
+      abiertas
+        ? `(${FECHA_TAREA} <= $2::date AND (${FECHA_TAREA} >= $1::date OR t.estado IN ('PENDIENTE', 'EN_PROCESO')
+             OR EXISTS (SELECT 1 FROM tareas t2 WHERE t2.planificacion_id = t.planificacion_id
+                         AND t2.estado IN ('PENDIENTE', 'EN_PROCESO'))))`
+        : enPeriodo,
+    );
+    const filas: SeguimientoFila[] = await this.db.query(
+      `SELECT t.id AS tarea_id, t.planificacion_id, coalesce(p.titulo, tt.nombre_tarea) AS actividad,
+              tt.nombre_tarea AS tipo, tt.color, tt.app_registro, t.lote_id, l.nombre_lote AS lote,
+              t.fecha_inicio::text AS fecha_inicio, ${FECHA_TAREA}::text AS fecha,
+              to_char(p.hora_inicio, 'HH24:MI') AS hora_inicio,
+              coalesce(p.prioridad::text, 'MEDIA') AS prioridad, c.nombre AS curso,
+              trim(cr.nombres || ' ' || cr.apellidos) AS creado_por,
+              (SELECT count(*)::int FROM planificacion_plantas pp WHERE pp.planificacion_id = p.id) AS plantas_objetivo,
+              u.id AS estudiante_id, trim(u.nombres || ' ' || u.apellidos) AS estudiante,
+              t.estado, ${SITUACION} AS situacion, ${diaFinalizacion()}::text AS finalizada,
+              r.por_revisar, r.validados, r.anulados, r.plantas_registradas, r.ultimo_registro
+         FROM tareas t
+         JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id
+         JOIN lotes l ON l.id = t.lote_id
+         JOIN usuarios u ON u.id = t.usuario_id
+         LEFT JOIN planificaciones p ON p.id = t.planificacion_id
+         LEFT JOIN cursos c ON c.id = p.curso_id
+         LEFT JOIN usuarios cr ON cr.id = p.creado_por
+         CROSS JOIN LATERAL (
+           SELECT count(*) FILTER (WHERE rg.estado = 'REGISTRADO')::int AS por_revisar,
+                  count(*) FILTER (WHERE rg.estado = 'VALIDADO')::int AS validados,
+                  count(*) FILTER (WHERE rg.estado = 'ANULADO')::int AS anulados,
+                  count(DISTINCT rg.planta_id) FILTER (WHERE rg.estado <> 'ANULADO')::int AS plantas_registradas,
+                  max(rg.fecha_registro) AS ultimo_registro
+             FROM registros rg WHERE rg.tarea_id = t.id
+         ) r
+        WHERE ${filtro}
+          AND t.estado <> 'CANCELADA'
+          AND ($6::int IS NULL OR p.creado_por = $6)
+          AND ($7::text IS NULL OR concat_ws(' ', p.titulo, tt.nombre_tarea, l.nombre_lote, l.codigo_lote,
+                 u.nombres, u.apellidos, u.cedula) ILIKE $7)
+        ORDER BY ${FECHA_TAREA}, t.planificacion_id, u.apellidos, u.nombres
+        LIMIT 2001`,
+      [...params, f.mias ? actor.sub : null, texto],
+    );
+    const limitado = filas.length > 2000;
+    const tareas = filas.slice(0, 2000);
+    const fotos = await this.evidencias.deTareas(tareas.map((t) => t.tarea_id));
+
+    const grupos = new Map<string, SeguimientoFila[]>();
+    for (const t of tareas) {
+      const clave = t.planificacion_id ? `p${t.planificacion_id}` : `t${t.tarea_id}`;
+      grupos.set(clave, [...(grupos.get(clave) ?? []), t]);
+    }
+    const resumir = (e: { estado: string; situacion: string; por_revisar: number }[]) => ({
+      tareas: e.length,
+      pendientes: e.filter((x) => x.estado === 'PENDIENTE').length,
+      en_proceso: e.filter((x) => x.estado === 'EN_PROCESO').length,
+      terminadas: e.filter((x) => x.estado === 'FINALIZADA').length,
+      vencidas: e.filter((x) => x.situacion === 'VENCIDA').length,
+      por_revisar: e.reduce((s, x) => s + x.por_revisar, 0),
+    });
+    const actividades = [...grupos.values()].map((g) => {
+      const a = g[0];
+      const estudiantes = g.map((t) => {
+        const e = fotos.get(t.tarea_id);
+        return {
+          tarea_id: t.tarea_id,
+          estudiante_id: t.estudiante_id,
+          nombre: t.estudiante,
+          estado: t.estado,
+          situacion: t.situacion,
+          finalizada: t.finalizada,
+          por_revisar: t.por_revisar,
+          validados: t.validados,
+          anulados: t.anulados,
+          plantas_registradas: t.plantas_registradas,
+          ultimo_registro: t.ultimo_registro,
+          fotos_minimas: e?.fotos_minimas ?? 0,
+          fotos_visibles: e?.fotos_visibles ?? 0,
+        };
+      });
+      const resumen = resumir(estudiantes);
+      return {
+        planificacion_id: a.planificacion_id,
+        actividad: a.actividad,
+        tipo: a.tipo,
+        color: a.color,
+        app_registro: a.app_registro,
+        lote_id: a.lote_id,
+        lote: a.lote,
+        fecha_inicio: a.fecha_inicio,
+        fecha: a.fecha,
+        hora_inicio: a.hora_inicio,
+        prioridad: a.prioridad,
+        curso: a.curso,
+        creado_por: a.creado_por,
+        plantas_objetivo: a.plantas_objetivo || null,
+        abierta: resumen.pendientes + resumen.en_proceso > 0,
+        resumen,
+        estudiantes,
+      };
+    });
+    // «Sin terminar»: solo las actividades con algún estudiante que no ha terminado (con todos sus estudiantes).
+    if (abiertas) actividades.splice(0, actividades.length, ...actividades.filter((x) => x.abierta));
+    // Primero las que tienen vencidas, luego las abiertas (la más próxima primero) y al final las terminadas.
+    const peso = (x: (typeof actividades)[number]) => (x.resumen.vencidas ? 0 : x.abierta ? 1 : 2);
+    actividades.sort(
+      (x, y) => peso(x) - peso(y) || (peso(x) < 2 ? x.fecha.localeCompare(y.fecha) : y.fecha.localeCompare(x.fecha)),
+    );
+    return {
+      limitado,
+      resumen: { actividades: actividades.length, ...resumir(actividades.flatMap((x) => x.estudiantes)) },
+      actividades,
+    };
+  }
+
   // -------------------------------------------------- 4. estudiantes
 
   /**
@@ -306,9 +493,9 @@ export class ReportesService {
            SELECT u.id FROM usuarios u
             WHERE CASE WHEN $4::int IS NOT NULL
                          THEN EXISTS (SELECT 1 FROM curso_estudiantes ce WHERE ce.curso_id = $4 AND ce.estudiante_id = u.id)
-                       WHEN $5 THEN EXISTS (SELECT 1 FROM tareas t WHERE t.usuario_id = u.id AND ${FILTRO_TAREAS})
+                       WHEN $6 THEN EXISTS (SELECT 1 FROM tareas t WHERE t.usuario_id = u.id AND ${FILTRO_TAREAS})
                        ELSE EXISTS (SELECT 1 FROM curso_estudiantes ce JOIN cursos c ON c.id = ce.curso_id
-                                     WHERE c.docente_id = $6 AND ce.estudiante_id = u.id) END
+                                     WHERE c.docente_id = $7 AND ce.estudiante_id = u.id) END
          )
          SELECT u.id, u.nombres, u.apellidos, u.cedula, ca.nombre AS carrera, s.situacion, coalesce(s.n, 0)::int AS n, s.validada
            FROM alcance a
