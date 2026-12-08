@@ -89,7 +89,10 @@ export class ResultadosService {
       `${this.consulta(`($1::registros_estado_enum IS NULL OR rg.estado = $1)
                          AND ($2::int IS NULL OR t.planificacion_id = $2)
                          AND ($3::int IS NULL OR t.lote_id = $3)`)}
-       ORDER BY t.fecha_finalizacion DESC NULLS LAST, t.id DESC, pr.fila NULLS FIRST, pr.columna, rg.id
+       -- Lo más reciente primero: la tarea con la última entrega del estudiante arriba (aunque aún
+       -- no la marque como terminada); dentro de la tarea, sus plantas en orden de la cuadrícula.
+       ORDER BY max(rg.fecha_registro) OVER (PARTITION BY rg.tarea_id) DESC NULLS LAST,
+                t.fecha_finalizacion DESC NULLS LAST, t.id DESC, pr.fila NULLS FIRST, pr.columna, rg.id
        LIMIT 500`,
       [filtro.estado ?? null, filtro.planificacion_id ?? null, filtro.lote_id ?? null],
     );
