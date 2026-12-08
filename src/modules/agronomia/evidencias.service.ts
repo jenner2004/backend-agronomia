@@ -664,25 +664,28 @@ export class EvidenciasService {
   /** Comprueba tarea, registro o evento y que sean del usuario. */
   private async resolverDestino(actor: UsuarioSesion, dto: SubirEvidenciaDto) {
     if (dto.afectacion_evento_id != null || dto.afectacion_evento_uuid != null) {
-      const [{ hay, con_uuid }] = await this.db.query(
+      // Identificador que genera el celular de Sanidad: Ander lo llamó id_cliente (uuid antes).
+      const [{ hay, col_uuid }] = await this.db.query(
         `SELECT to_regclass('public.fito_afectaciones') IS NOT NULL AS hay,
-                EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
-                          AND table_name = 'fito_afectaciones' AND column_name = 'uuid') AS con_uuid`,
+                (SELECT column_name FROM information_schema.columns
+                  WHERE table_schema = 'public' AND table_name = 'fito_afectaciones'
+                    AND column_name IN ('id_cliente', 'uuid')
+                  ORDER BY column_name = 'id_cliente' DESC LIMIT 1) AS col_uuid`,
       );
       if (!hay)
         throw new NotFoundException(
           'El módulo de Sanidad aún no tiene su tabla de eventos',
         );
-      // El uuid del evento solo sirve si Sanidad agregó la columna fito_afectaciones.uuid.
-      if (dto.afectacion_evento_uuid != null && !con_uuid) {
+      if (dto.afectacion_evento_uuid != null && !col_uuid) {
         throw new BadRequestException(
-          'Esta base aún no tiene fito_afectaciones.uuid: envíe afectacion_evento_id',
+          'Esta base aún no tiene fito_afectaciones.id_cliente: envíe afectacion_evento_id',
         );
       }
       const [ev] = await this.db.query(
         dto.afectacion_evento_id != null
           ? `SELECT id, registrado_por, estado::text AS estado FROM fito_afectaciones WHERE id = $1`
-          : `SELECT id, registrado_por, estado::text AS estado FROM fito_afectaciones WHERE uuid::text = lower($1)`,
+          : `SELECT id, registrado_por, estado::text AS estado FROM fito_afectaciones
+              WHERE ${col_uuid === 'id_cliente' ? 'id_cliente' : 'uuid'}::text = lower($1)`,
         [dto.afectacion_evento_id ?? dto.afectacion_evento_uuid],
       );
       if (!ev)

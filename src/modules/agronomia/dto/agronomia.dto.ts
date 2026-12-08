@@ -832,7 +832,7 @@ export class SubirEvidenciaDto {
   @IsInt({ message: 'afectacion_evento_id debe ser un número' })
   afectacion_evento_id?: number;
 
-  /** Alternativa a afectacion_evento_id si Sanidad agregó fito_afectaciones.uuid. */
+  /** Alternativa a afectacion_evento_id: el id_cliente (uuid) que el celular de Sanidad dio al evento. */
   @IsOptional()
   @IsUUID('all', { message: 'afectacion_evento_uuid debe ser un UUID' })
   afectacion_evento_uuid?: string;
